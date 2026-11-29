@@ -23,6 +23,7 @@ pub enum Error {
     PaymentAlreadyApproved = 11,
     PaymentNotApproved = 12,
     PaymentAlreadyExecuted = 13,
+    ApproverMustDifferFromOwner = 14,
 }
 
 #[contracttype]
@@ -109,7 +110,9 @@ impl StellocVault {
         }
         admin.require_auth();
         env.storage().instance().set(&DataKey::Admin, &admin);
-        env.storage().instance().set(&DataKey::NextPaymentId, &1_u64);
+        env.storage()
+            .instance()
+            .set(&DataKey::NextPaymentId, &1_u64);
         Ok(())
     }
 
@@ -131,6 +134,9 @@ impl StellocVault {
         if per_payment_limit <= 0 {
             return Err(Error::InvalidAmount);
         }
+        if owner == approver {
+            return Err(Error::ApproverMustDifferFromOwner);
+        }
 
         let allocation = Allocation {
             id,
@@ -143,12 +149,17 @@ impl StellocVault {
             allowed_recipients,
         };
         Self::put_allocation(&env, &allocation);
-        AllocationCreated { id, owner, token }.publish(&env);
+        AllocationCreated {
+            allocation_id: id,
+            owner,
+            token,
+        }
+        .publish(&env);
         Ok(())
     }
 
     pub fn deposit(env: Env, allocation_id: u64, from: Address, amount: i128) -> Result<(), Error> {
-        let mut allocation = Self::get_allocation(&env, allocation_id)?;
+        let mut allocation = Self::get_allocation(env.clone(), allocation_id)?;
         if amount <= 0 {
             return Err(Error::InvalidAmount);
         }
@@ -160,7 +171,11 @@ impl StellocVault {
         );
         allocation.balance += amount;
         Self::put_allocation(&env, &allocation);
-        FundsDeposited { allocation_id, amount }.publish(&env);
+        FundsDeposited {
+            allocation_id,
+            amount,
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -171,7 +186,7 @@ impl StellocVault {
         amount: i128,
         reference: soroban_sdk::BytesN<32>,
     ) -> Result<u64, Error> {
-        let allocation = Self::get_allocation(&env, allocation_id)?;
+        let allocation = Self::get_allocation(env.clone(), allocation_id)?;
         allocation.owner.require_auth();
         Self::validate_payment(&env, &allocation, &recipient, amount)?;
 
@@ -193,32 +208,42 @@ impl StellocVault {
         env.storage()
             .instance()
             .set(&DataKey::NextPaymentId, &(payment_id + 1));
-        PaymentRequested { payment_id, allocation_id, recipient, amount }.publish(&env);
+        PaymentRequested {
+            payment_id,
+            allocation_id,
+            recipient,
+            amount,
+        }
+        .publish(&env);
         Ok(payment_id)
     }
 
     pub fn approve_payment(env: Env, payment_id: u64) -> Result<(), Error> {
-        let mut payment = Self::get_payment(&env, payment_id)?;
+        let mut payment = Self::get_payment(env.clone(), payment_id)?;
         if payment.approved {
             return Err(Error::PaymentAlreadyApproved);
         }
-        let allocation = Self::get_allocation(&env, payment.allocation_id)?;
+        let allocation = Self::get_allocation(env.clone(), payment.allocation_id)?;
         allocation.approver.require_auth();
         payment.approved = true;
         Self::put_payment(&env, &payment);
-        PaymentApproved { payment_id, approver: allocation.approver }.publish(&env);
+        PaymentApproved {
+            payment_id,
+            approver: allocation.approver,
+        }
+        .publish(&env);
         Ok(())
     }
 
     pub fn execute_payment(env: Env, payment_id: u64) -> Result<(), Error> {
-        let mut payment = Self::get_payment(&env, payment_id)?;
+        let mut payment = Self::get_payment(env.clone(), payment_id)?;
         if payment.executed {
             return Err(Error::PaymentAlreadyExecuted);
         }
         if !payment.approved {
             return Err(Error::PaymentNotApproved);
         }
-        let mut allocation = Self::get_allocation(&env, payment.allocation_id)?;
+        let mut allocation = Self::get_allocation(env.clone(), payment.allocation_id)?;
         Self::validate_payment(&env, &allocation, &payment.recipient, payment.amount)?;
 
         token::Client::new(&env, &allocation.token).transfer(
@@ -230,7 +255,12 @@ impl StellocVault {
         payment.executed = true;
         Self::put_allocation(&env, &allocation);
         Self::put_payment(&env, &payment);
-        PaymentExecuted { payment_id, recipient: payment.recipient, amount: payment.amount }.publish(&env);
+        PaymentExecuted {
+            payment_id,
+            recipient: payment.recipient,
+            amount: payment.amount,
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -294,5 +324,196 @@ impl StellocVault {
         env.storage()
             .persistent()
             .extend_ttl(&key, DAY_IN_LEDGERS, DAY_IN_LEDGERS * 365);
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use soroban_sdk::testutils::{Address as _, Ledger as _};
+    use soroban_sdk::BytesN;
+
+    struct TestContext {
+        env: Env,
+        contract_id: Address,
+        owner: Address,
+        approver: Address,
+        token: Address,
+        recipient: Address,
+    }
+
+    fn setup() -> TestContext {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(StellocVault, ());
+        let client = StellocVaultClient::new(&env, &contract_id);
+        let owner = Address::generate(&env);
+        client.initialize(&owner);
+
+        TestContext {
+            approver: Address::generate(&env),
+            token: Address::generate(&env),
+            recipient: Address::generate(&env),
+            env,
+            contract_id,
+            owner,
+        }
+    }
+
+    fn create_allocation(context: &TestContext, per_payment_limit: i128) {
+        let client = StellocVaultClient::new(&context.env, &context.contract_id);
+        let recipients = Vec::from_array(&context.env, [context.recipient.clone()]);
+        client.create_allocation(
+            &1,
+            &context.owner,
+            &context.approver,
+            &context.token,
+            &per_payment_limit,
+            &100,
+            &recipients,
+        );
+    }
+
+    fn set_allocation_balance(context: &TestContext, balance: i128) {
+        let client = StellocVaultClient::new(&context.env, &context.contract_id);
+        let mut allocation = client.get_allocation(&1);
+        allocation.balance = balance;
+        context.env.as_contract(&context.contract_id, || {
+            context
+                .env
+                .storage()
+                .persistent()
+                .set(&DataKey::Allocation(1), &allocation);
+        });
+    }
+
+    #[test]
+    fn creates_and_persists_an_allocation() {
+        let context = setup();
+        let client = StellocVaultClient::new(&context.env, &context.contract_id);
+        let recipients = Vec::from_array(&context.env, [context.recipient.clone()]);
+        create_allocation(&context, 5_000);
+
+        assert_eq!(
+            client.get_allocation(&1),
+            Allocation {
+                id: 1,
+                owner: context.owner,
+                approver: context.approver,
+                token: context.token,
+                balance: 0,
+                per_payment_limit: 5_000,
+                expires_at_ledger: 100,
+                allowed_recipients: recipients,
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_duplicate_allocation_ids() {
+        let context = setup();
+        let client = StellocVaultClient::new(&context.env, &context.contract_id);
+        let recipients = Vec::from_array(&context.env, [context.recipient.clone()]);
+        create_allocation(&context, 1);
+
+        assert_eq!(
+            client.try_create_allocation(
+                &1,
+                &context.owner,
+                &context.approver,
+                &context.token,
+                &1,
+                &100,
+                &recipients,
+            ),
+            Err(Ok(Error::AllocationAlreadyExists))
+        );
+    }
+
+    #[test]
+    fn rejects_a_second_initialization() {
+        let context = setup();
+        let client = StellocVaultClient::new(&context.env, &context.contract_id);
+
+        assert_eq!(
+            client.try_initialize(&context.owner),
+            Err(Ok(Error::AlreadyInitialized))
+        );
+    }
+
+    #[test]
+    fn requires_an_independent_approver() {
+        let context = setup();
+        let client = StellocVaultClient::new(&context.env, &context.contract_id);
+        let recipients = Vec::from_array(&context.env, [context.recipient.clone()]);
+
+        assert_eq!(
+            client.try_create_allocation(
+                &1,
+                &context.owner,
+                &context.owner,
+                &context.token,
+                &100,
+                &100,
+                &recipients,
+            ),
+            Err(Ok(Error::ApproverMustDifferFromOwner))
+        );
+    }
+
+    #[test]
+    fn rejects_payment_requests_above_the_allocation_limit() {
+        let context = setup();
+        let client = StellocVaultClient::new(&context.env, &context.contract_id);
+        create_allocation(&context, 50);
+        set_allocation_balance(&context, 100);
+
+        assert_eq!(
+            client.try_request_payment(
+                &1,
+                &context.recipient,
+                &51,
+                &BytesN::from_array(&context.env, &[0; 32]),
+            ),
+            Err(Ok(Error::PaymentLimitExceeded))
+        );
+    }
+
+    #[test]
+    fn rejects_payment_requests_to_recipients_outside_the_policy() {
+        let context = setup();
+        let client = StellocVaultClient::new(&context.env, &context.contract_id);
+        let unapproved_recipient = Address::generate(&context.env);
+        create_allocation(&context, 100);
+        set_allocation_balance(&context, 100);
+
+        assert_eq!(
+            client.try_request_payment(
+                &1,
+                &unapproved_recipient,
+                &50,
+                &BytesN::from_array(&context.env, &[1; 32]),
+            ),
+            Err(Ok(Error::RecipientNotAllowed))
+        );
+    }
+
+    #[test]
+    fn rejects_payment_requests_after_an_allocation_expires() {
+        let context = setup();
+        let client = StellocVaultClient::new(&context.env, &context.contract_id);
+        create_allocation(&context, 100);
+        set_allocation_balance(&context, 100);
+        context.env.ledger().set_sequence_number(101);
+
+        assert_eq!(
+            client.try_request_payment(
+                &1,
+                &context.recipient,
+                &50,
+                &BytesN::from_array(&context.env, &[2; 32]),
+            ),
+            Err(Ok(Error::AllocationExpired))
+        );
     }
 }

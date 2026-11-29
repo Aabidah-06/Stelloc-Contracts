@@ -159,3 +159,4 @@ vite.config.ts.timestamp-*
 # Rust/Soroban artifacts
 /target/
 *.wasm
+/test_snapshots/
