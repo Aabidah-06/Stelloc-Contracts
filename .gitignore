@@ -160,3 +160,4 @@ vite.config.ts.timestamp-*
 /target/
 *.wasm
 /test_snapshots/
+/artifacts/
