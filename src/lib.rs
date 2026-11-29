@@ -331,7 +331,15 @@ impl StellocVault {
 mod test {
     use super::*;
     use soroban_sdk::testutils::{Address as _, Ledger as _};
-    use soroban_sdk::BytesN;
+    use soroban_sdk::{token::StellarAssetClient, BytesN};
+
+    #[contract]
+    struct TestAccount;
+
+    #[contractimpl]
+    impl TestAccount {
+        pub fn noop() {}
+    }
 
     struct TestContext {
         env: Env,
@@ -347,13 +355,16 @@ mod test {
         env.mock_all_auths();
         let contract_id = env.register(StellocVault, ());
         let client = StellocVaultClient::new(&env, &contract_id);
-        let owner = Address::generate(&env);
+        let owner = env.register(TestAccount, ());
         client.initialize(&owner);
+        let token = env
+            .register_stellar_asset_contract_v2(Address::generate(&env))
+            .address();
 
         TestContext {
-            approver: Address::generate(&env),
-            token: Address::generate(&env),
-            recipient: Address::generate(&env),
+            approver: env.register(TestAccount, ()),
+            token,
+            recipient: env.register(TestAccount, ()),
             env,
             contract_id,
             owner,
@@ -361,30 +372,33 @@ mod test {
     }
 
     fn create_allocation(context: &TestContext, per_payment_limit: i128) {
+        create_allocation_with_expiry(context, 1, per_payment_limit, 100);
+    }
+
+    fn create_allocation_with_expiry(
+        context: &TestContext,
+        id: u64,
+        per_payment_limit: i128,
+        expires_at_ledger: u32,
+    ) {
         let client = StellocVaultClient::new(&context.env, &context.contract_id);
         let recipients = Vec::from_array(&context.env, [context.recipient.clone()]);
         client.create_allocation(
-            &1,
+            &id,
             &context.owner,
             &context.approver,
             &context.token,
             &per_payment_limit,
-            &100,
+            &expires_at_ledger,
             &recipients,
         );
     }
 
-    fn set_allocation_balance(context: &TestContext, balance: i128) {
+    fn deposit_into_allocation(context: &TestContext, allocation_id: u64, amount: i128) {
         let client = StellocVaultClient::new(&context.env, &context.contract_id);
-        let mut allocation = client.get_allocation(&1);
-        allocation.balance = balance;
-        context.env.as_contract(&context.contract_id, || {
-            context
-                .env
-                .storage()
-                .persistent()
-                .set(&DataKey::Allocation(1), &allocation);
-        });
+        let asset = StellarAssetClient::new(&context.env, &context.token);
+        asset.mint(&context.owner, &amount);
+        client.deposit(&allocation_id, &context.owner, &amount);
     }
 
     #[test]
@@ -466,7 +480,7 @@ mod test {
         let context = setup();
         let client = StellocVaultClient::new(&context.env, &context.contract_id);
         create_allocation(&context, 50);
-        set_allocation_balance(&context, 100);
+        deposit_into_allocation(&context, 1, 100);
 
         assert_eq!(
             client.try_request_payment(
@@ -485,7 +499,7 @@ mod test {
         let client = StellocVaultClient::new(&context.env, &context.contract_id);
         let unapproved_recipient = Address::generate(&context.env);
         create_allocation(&context, 100);
-        set_allocation_balance(&context, 100);
+        deposit_into_allocation(&context, 1, 100);
 
         assert_eq!(
             client.try_request_payment(
@@ -503,7 +517,7 @@ mod test {
         let context = setup();
         let client = StellocVaultClient::new(&context.env, &context.contract_id);
         create_allocation(&context, 100);
-        set_allocation_balance(&context, 100);
+        deposit_into_allocation(&context, 1, 100);
         context.env.ledger().set_sequence_number(101);
 
         assert_eq!(
@@ -513,6 +527,109 @@ mod test {
                 &50,
                 &BytesN::from_array(&context.env, &[2; 32]),
             ),
+            Err(Ok(Error::AllocationExpired))
+        );
+    }
+
+    #[test]
+    fn rejects_payment_requests_that_exceed_the_funded_balance() {
+        let context = setup();
+        let client = StellocVaultClient::new(&context.env, &context.contract_id);
+        create_allocation(&context, 100);
+        deposit_into_allocation(&context, 1, 25);
+
+        assert_eq!(
+            client.try_request_payment(
+                &1,
+                &context.recipient,
+                &26,
+                &BytesN::from_array(&context.env, &[3; 32]),
+            ),
+            Err(Ok(Error::InsufficientAllocationBalance))
+        );
+    }
+
+    #[test]
+    fn an_unapproved_payment_cannot_settle() {
+        let context = setup();
+        let client = StellocVaultClient::new(&context.env, &context.contract_id);
+        let token_client = token::Client::new(&context.env, &context.token);
+        create_allocation(&context, 100);
+        deposit_into_allocation(&context, 1, 100);
+        let payment_id = client.request_payment(
+            &1,
+            &context.recipient,
+            &40,
+            &BytesN::from_array(&context.env, &[4; 32]),
+        );
+
+        assert_eq!(
+            client.try_execute_payment(&payment_id),
+            Err(Ok(Error::PaymentNotApproved))
+        );
+        assert_eq!(client.get_allocation(&1).balance, 100);
+        assert_eq!(token_client.balance(&context.contract_id), 100);
+        assert_eq!(token_client.balance(&context.recipient), 0);
+    }
+
+    #[test]
+    fn approved_payment_moves_the_exact_amount_from_its_allocation_only() {
+        let context = setup();
+        let client = StellocVaultClient::new(&context.env, &context.contract_id);
+        let token_client = token::Client::new(&context.env, &context.token);
+        create_allocation(&context, 100);
+        create_allocation_with_expiry(&context, 2, 100, 100);
+        deposit_into_allocation(&context, 1, 100);
+        deposit_into_allocation(&context, 2, 70);
+        let payment_id = client.request_payment(
+            &1,
+            &context.recipient,
+            &40,
+            &BytesN::from_array(&context.env, &[5; 32]),
+        );
+
+        client.approve_payment(&payment_id);
+        client.execute_payment(&payment_id);
+
+        assert_eq!(client.get_allocation(&1).balance, 60);
+        assert_eq!(client.get_allocation(&2).balance, 70);
+        assert_eq!(token_client.balance(&context.contract_id), 130);
+        assert_eq!(token_client.balance(&context.recipient), 40);
+        assert_eq!(
+            client.get_payment(&payment_id),
+            Payment {
+                id: payment_id,
+                allocation_id: 1,
+                recipient: context.recipient.clone(),
+                amount: 40,
+                reference: BytesN::from_array(&context.env, &[5; 32]),
+                approved: true,
+                executed: true,
+            }
+        );
+        assert_eq!(
+            client.try_execute_payment(&payment_id),
+            Err(Ok(Error::PaymentAlreadyExecuted))
+        );
+    }
+
+    #[test]
+    fn an_approved_payment_cannot_settle_after_expiry() {
+        let context = setup();
+        let client = StellocVaultClient::new(&context.env, &context.contract_id);
+        create_allocation_with_expiry(&context, 1, 100, 10);
+        deposit_into_allocation(&context, 1, 100);
+        let payment_id = client.request_payment(
+            &1,
+            &context.recipient,
+            &40,
+            &BytesN::from_array(&context.env, &[6; 32]),
+        );
+        client.approve_payment(&payment_id);
+        context.env.ledger().set_sequence_number(11);
+
+        assert_eq!(
+            client.try_execute_payment(&payment_id),
             Err(Ok(Error::AllocationExpired))
         );
     }
