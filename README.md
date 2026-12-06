@@ -1,30 +1,30 @@
 # Stelloc Contracts
 
-Soroban smart contracts that enforce purpose-bound organizational spending on
-Stellar. Funds are held by the vault contract and accounted for in named
-allocations such as `education`, `healthcare`, or `payroll`.
+**Soroban vault infrastructure for programmable, purpose-bound treasury spending on Stellar.**
 
-An allocation has its own token balance, authorised recipient list, expiry,
-payment limit, owner, independent approver, and immutable refund destination.
-A payment cannot settle until the contract verifies those restrictions and the
-designated approver authorises the exact request. After expiry, unspent funds
-can return only to the address committed in the allocation policy.
+Stelloc Contracts is the financial enforcement layer of Stelloc. It holds Stellar tokens in a vault and accounts for them through named allocations. Each allocation commits to an owner, a separate approver, permitted recipients, a payment limit, a ledger expiry and an immutable refund destination.
 
-The contract rejects an allocation whose owner and approver are the same
-address. This keeps the first release's approval rule enforceable on-chain.
+## What the contracts solve
 
+A transfer to an ordinary treasury account does not inherently restrict how the recipient spends the funds. Grant providers, organisations and departmental finance teams must otherwise depend on administrative controls and retrospective audits. Stelloc encodes spending conditions in the vault so that a payment must satisfy the committed policy before tokens can settle.
 
-## About Stelloc
+## On-chain guarantees and boundaries
 
-Stelloc is a purpose-bound treasury system built on Stellar and Soroban for organisations managing grants, departmental budgets, payroll and other earmarked funds.
+| Mechanism | Enforcement |
+| --- | --- |
+| Allocation accounting | Deposits are credited to individual allocation balances. |
+| Recipient restrictions | Payment recipients must belong to the committed allowlist. |
+| Independent approval | Owner and approver must be distinct; approval applies to the exact request. |
+| Spending policy | The vault checks limits, balance and expiry before settlement. |
+| Expiry recovery | Remaining funds return only to the precommitted refund destination. |
+| Token admission | The administrator controls which token contracts may back new allocations, not allocation spending. |
+| Auditability | Contract events provide public evidence of allocation and payment activity. |
 
-**Problem:** Conventional treasury balances do not enforce what money may be spent on, who may receive it or who must approve a payment. Organisations often rely on manual checks and fragmented audit records.
+These controls do not prove the real-world purpose of a recipient's subsequent spending. They enforce the on-chain policy, not off-chain invoices or legal compliance.
 
-**Solution:** Stelloc associates funds with explicit allocation policies and enforces payment restrictions in a Soroban vault. Independent approval, recipient allowlists, spending limits and expiry rules make spending verifiable rather than dependent solely on an application administrator.
+## Why this matters to Stellar
 
-### Why Stellar?
-
-Stellar provides the settlement network, token infrastructure and public transaction records; Soroban supplies programmable enforcement. Stelloc demonstrates how these capabilities can support accountable grant disbursement and organisational treasury workflows. Its separated architecture also gives ecosystem contributors reusable integration examples.
+Stelloc applies Soroban's programmable authorization and token interfaces to grant disbursement, restricted budgets and organisational finance. It demonstrates a reusable vault pattern in which application services cannot override financial policy, while Stellar provides settlement and public transaction evidence.
 
 ## Architecture and repositories
 
