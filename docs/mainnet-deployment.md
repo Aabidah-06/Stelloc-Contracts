@@ -22,6 +22,9 @@ automatic **NO-GO**.
 
 ## Gate 1: freeze and reproduce the release
 
+- [ ] An independent Soroban reviewer has signed the report for the exact
+      source commit and Wasm SHA-256 in `release/manifest.json`; issue #4 is
+      closed with no unresolved critical or high finding.
 - [ ] Release commit is tagged and protected; all required CI checks pass.
 - [ ] `powershell -NoProfile -ExecutionPolicy Bypass -File
       scripts/verify-release.ps1 -Network mainnet -RequireClean` reports `PASS`
@@ -35,7 +38,8 @@ automatic **NO-GO**.
 - [ ] Estimated upload, deploy, initialization and operating costs are
       recorded and approved.
 
-**Abort:** any version, commit, digest, passphrase, CI, review or cost mismatch.
+**Abort:** missing independent security approval or any version, commit,
+digest, passphrase, CI, review or cost mismatch.
 
 ## Gate 2: custody and signing
 

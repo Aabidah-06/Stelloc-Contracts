@@ -1,10 +1,11 @@
 {
   "contract": "stelloc_contracts",
-  "source_commit": "5317a329a7c20f6d8e0447b94275b44d081a2f45",
+  "source_commit": "576a32dbf6882422401a4f1a130ed771a0bef074",
   "rust_version": "1.100.1",
   "stellar_cli_version": "30.0.1",
   "stellar_cli_linux_archive_sha256": "48c70074020e09af0a3ebbd2bf62d53c9aec47935e49a112d3cd90fb4e37658f",
   "soroban_sdk_version": "29.0.1",
   "wasm_path": "target/wasm32v1-none/release/stelloc_contracts.wasm",
-  "wasm_sha256": "9ee32b8328486c85d10c497b082502c39f321c8915272d6a2ce3a393a00d88b9"
+  "wasm_sha256": "a45158e8eb3a7b5dacfa00550f5a65e37aff02cc530d16a5abe87773bca2cd67",
+  "security_review_status": "pending-independent-review"
 }
