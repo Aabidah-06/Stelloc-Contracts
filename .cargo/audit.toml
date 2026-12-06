@@ -11,6 +11,8 @@ ignore = [
 # Continue surfacing ecosystem warnings without failing the build. Any warning
 # that reaches the deployed Wasm must be remediated or separately assessed.
 deny = []
+format = "terminal"
+quiet = false
 show_tree = true
 
 [yanked]
