@@ -1,0 +1,83 @@
+[CmdletBinding()]
+param(
+    [ValidateSet("testnet", "mainnet")]
+    [string]$Network = "testnet",
+
+    [switch]$RequireClean
+)
+
+$ErrorActionPreference = "Stop"
+$repositoryRoot = Split-Path -Parent $PSScriptRoot
+Push-Location $repositoryRoot
+
+try {
+    $manifest = Get-Content -LiteralPath "release/manifest.json" -Raw | ConvertFrom-Json
+    $expectedPassphrases = @{
+        testnet = "Test SDF Network ; September 2015"
+        mainnet = "Public Global Stellar Network ; September 2015"
+    }
+
+    $rustVersionOutput = (rustc --version | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or $rustVersionOutput -notmatch "(?m)^rustc $([regex]::Escape($manifest.rust_version))\b") {
+        throw "Expected Rust $($manifest.rust_version); received '$rustVersionOutput'."
+    }
+
+    $stellarVersionOutput = (stellar --version | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or $stellarVersionOutput -notmatch "(?m)^stellar $([regex]::Escape($manifest.stellar_cli_version))\b") {
+        throw "Expected Stellar CLI $($manifest.stellar_cli_version); received '$stellarVersionOutput'."
+    }
+
+    $networkConfiguration = stellar network ls --long | Out-String
+    if ($LASTEXITCODE -ne 0) {
+        throw "Unable to read Stellar CLI network configuration."
+    }
+    $networkPattern = "(?ms)^Name: $([regex]::Escape($Network))\r?\n.*?^Network passphrase: $([regex]::Escape($expectedPassphrases[$Network]))\r?$"
+    if ($networkConfiguration -notmatch $networkPattern) {
+        throw "The '$Network' alias is missing or its network passphrase is not the canonical value."
+    }
+
+    if ($RequireClean) {
+        $trackedChanges = git status --porcelain --untracked-files=no
+        if ($LASTEXITCODE -ne 0 -or $trackedChanges) {
+            throw "Tracked working-tree changes exist. Commit or discard them before release verification."
+        }
+    }
+
+    & "$PSScriptRoot/assert-no-secrets.ps1"
+    if ($LASTEXITCODE -ne 0) {
+        throw "Secret scan failed."
+    }
+
+    cargo fmt --all -- --check
+    if ($LASTEXITCODE -ne 0) {
+        throw "Rust formatting verification failed."
+    }
+
+    cargo test --locked
+    if ($LASTEXITCODE -ne 0) {
+        throw "Contract tests failed."
+    }
+
+    stellar contract build --locked
+    if ($LASTEXITCODE -ne 0) {
+        throw "Contract build failed."
+    }
+
+    $artifactHash = (Get-FileHash -LiteralPath $manifest.wasm_path -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($artifactHash -cne $manifest.wasm_sha256) {
+        throw "Wasm hash mismatch. Expected $($manifest.wasm_sha256), received $artifactHash."
+    }
+
+    [PSCustomObject]@{
+        network = $Network
+        network_passphrase = $expectedPassphrases[$Network]
+        rust = $manifest.rust_version
+        stellar_cli = $manifest.stellar_cli_version
+        source_commit = $manifest.source_commit
+        wasm_sha256 = $artifactHash
+        result = "PASS"
+    } | Format-List
+}
+finally {
+    Pop-Location
+}

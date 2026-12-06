@@ -1,48 +1,49 @@
 # Testnet deployment and release playbook
 
-This playbook deploys the Stelloc vault to **Stellar Testnet only**. It must
-never be run with a Mainnet network setting, a production treasury account, or
-a production secret.
+This is the exact rehearsal path for a Stelloc vault release. It targets
+Stellar Testnet only. Mainnet releases use the additional gates in
+[`mainnet-deployment.md`](mainnet-deployment.md).
 
-## Prerequisites
+## Pinned release inputs
 
-- Rust stable with the `wasm32v1-none` target.
-- Stellar CLI 30.x or newer (`winget install --id Stellar.StellarCLI` on
-  Windows).
-- A newly created, funded Testnet-only deployer identity. Store its secret in
-  the operating system secure store; do not commit it or paste it into tickets.
-- A clean checkout with the release commit checked out and `cargo test`
-  passing.
+The authoritative versions and artifact digest are in
+[`release/manifest.json`](../release/manifest.json):
 
-## Build and review the artifact
+- Rust `1.100.1`, installed by `rust-toolchain.toml`.
+- Stellar CLI `30.0.1`; CI verifies the downloaded Linux archive against its
+  published SHA-256 before installation.
+- Soroban SDK `29.0.1`, resolved by `Cargo.lock`.
+- Canonical Testnet passphrase: `Test SDF Network ; September 2015`.
 
-From this repository root:
+Run the complete preflight from a clean checkout:
 
 ```powershell
-cargo test --locked
-stellar contract build --locked
-Get-FileHash target/wasm32v1-none/release/stelloc_contracts.wasm -Algorithm SHA256
+powershell -NoProfile -ExecutionPolicy Bypass -File `
+  scripts/verify-release.ps1 -Network testnet -RequireClean
 ```
 
-Use `stellar contract build` rather than a direct Cargo Wasm build: the
-Soroban SDK checks that the Stellar CLI supplies its contract build metadata.
+The command fails closed on a dirty tracked tree, wrong tool version, wrong
+network passphrase, test or formatting failure, suspected committed private
+key, build failure, or Wasm digest mismatch. Do not deploy after any failure.
 
-Record the commit SHA and artifact SHA-256 in
-[`deployments/testnet.md`](deployments/testnet.md). A reviewer must confirm
-that the commit has passed CI before deployment.
+## Deployer custody
 
-## Deploy to Testnet
-
-Generate a dedicated identity once, using the secure store. `--fund` requests
-Testnet funds; it must not be used as a production identity.
+Create a fresh Testnet-only identity in the operating-system secure store.
+Never pass a secret seed directly on the command line, put it in an environment
+variable, or record it in GitHub, a terminal transcript, or this repository.
 
 ```powershell
-stellar keys generate stelloc-testnet-deployer --secure-store --fund
+stellar keys generate stelloc-testnet-deployer --secure-store
 stellar keys public-key stelloc-testnet-deployer
 ```
 
-Deploy the reviewed Wasm. Save the command output: the returned `C...` value
-is the immutable Testnet contract ID.
+Fund only the public key through the official Testnet Friendbot. Confirm the
+public key and `testnet` network alias before every signing command.
+
+## Deploy and initialize
+
+Save the public outputs from the deployment: Wasm upload transaction, deploy
+transaction, contract ID, initialization transaction and UTC timestamps.
 
 ```powershell
 stellar contract deploy `
@@ -50,12 +51,7 @@ stellar contract deploy `
   --source-account stelloc-testnet-deployer `
   --network testnet `
   --alias stelloc-vault-testnet
-```
 
-Immediately initialise the contract using a public admin address controlled by
-the Testnet operational owner. This is a one-time action.
-
-```powershell
 stellar contract invoke `
   --id <TESTNET_CONTRACT_ID> `
   --source-account stelloc-testnet-deployer `
@@ -63,43 +59,58 @@ stellar contract invoke `
   -- initialize --admin <TESTNET_ADMIN_G_ADDRESS>
 ```
 
-Record the deploy and initialize transaction hashes, returned contract ID,
-artifact SHA-256, UTC timestamp, deployer public key, and release commit in
-`deployments/testnet.md`. Never record a seed phrase or secret key.
+`initialize` is one-time and must be called before allocation creation. Abort
+before it if the returned contract ID is not the one shown in the successful
+deployment transaction.
 
-## Verify the deployment
+## Verify the live contract
 
-Use the deployed ID to run a read-only call and retrieve the exact Wasm that
-is live on Testnet. Compare its SHA-256 with the reviewed release artifact.
+Fetch the deployed Wasm into the ignored `target` directory and compare it to
+the reviewed digest. The first read-only query must return contract error `#4`
+(`AllocationNotFound`) before an allocation exists.
 
 ```powershell
+stellar contract fetch `
+  --id <TESTNET_CONTRACT_ID> `
+  --network testnet `
+  --out-file target/live-testnet.wasm
+
+Get-FileHash target/live-testnet.wasm -Algorithm SHA256
+
 stellar contract invoke `
   --id <TESTNET_CONTRACT_ID> `
   --source-account stelloc-testnet-deployer `
   --network testnet `
   --send no -- get-allocation --id 1
-
-stellar contract fetch `
-  --id <TESTNET_CONTRACT_ID> `
-  --network testnet `
-  --out-file artifacts/stelloc-vault-testnet.wasm
-
-Get-FileHash artifacts/stelloc-vault-testnet.wasm -Algorithm SHA256
 ```
 
-The first call is expected to return `AllocationNotFound` before any allocation
-is created. Its purpose is to confirm that the deployed interface responds.
+For the rehearsal only, create a zero-balance allocation using Testnet
+addresses and query its `AllocationCreated` event. This proves state writes,
+authorization, read queries and event indexing without moving tokens.
 
-## Upgrade and rollback safety
+```powershell
+stellar events `
+  --network testnet `
+  --start-ledger <DEPLOYMENT_LEDGER> `
+  --id <TESTNET_CONTRACT_ID> `
+  --output json
+```
 
-Do not overwrite a deployed contract as a routine release mechanism. Each
-release must deploy a new contract ID, run the same Testnet verification, and
-be recorded separately. Migration from an existing vault requires a reviewed,
-explicit migration plan because allocation balances and approvals are
-stateful.
+Record the immutable public evidence in
+[`deployments/testnet.md`](deployments/testnet.md).
 
-If a release is rejected, roll back by keeping the previously approved
-contract ID as the application configuration target and disabling the new ID
-in the backend/frontend configuration. Do not move real funds automatically.
-Document the decision, incident reference, and replacement deployment in the
-deployment record.
+## Abort and rollback decision points
+
+1. **Before upload:** abort on any preflight failure or missing reviewer.
+2. **After upload, before deploy:** abort if the upload transaction failed or
+   the observed Wasm digest differs from the release manifest.
+3. **After deploy, before initialize:** abort if the contract ID or deployment
+   transaction cannot be independently verified.
+4. **After initialize, before application cutover:** abort if the fetched Wasm,
+   read-only query, zero-balance allocation, or event query fails.
+5. **After cutover:** restore the previous approved contract ID in application
+   configuration. Do not migrate balances or approvals automatically.
+
+Stelloc contracts are stateful and this release has no in-place upgrade or
+emergency pause path. A replacement requires a new reviewed deployment and an
+explicit balance/state migration plan.
