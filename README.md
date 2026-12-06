@@ -37,9 +37,21 @@ and signs user transactions. Neither can bypass the contract's rules.
 ## Local development
 
 ```sh
-cargo test
+cargo test --locked
 ```
 
-The project targets Soroban SDK 29. Deployments will initially use Stellar
-Testnet and test-token contracts only. Never use production treasury keys for
-development.
+The release toolchain, CLI download and expected Wasm digest are pinned in
+[`release/manifest.json`](release/manifest.json). Run the same fail-closed
+verification used by CI before a deployment:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File `
+  scripts/verify-release.ps1 -Network testnet -RequireClean
+```
+
+Use the [Testnet rehearsal playbook](docs/testnet-deployment.md) for test
+deployments and the gated [Mainnet checklist](docs/mainnet-deployment.md) for a
+production release decision. Public Testnet transaction, contract, artifact
+and event evidence is recorded in
+[`docs/deployments/testnet.md`](docs/deployments/testnet.md). Never use or
+record production treasury keys during development.
