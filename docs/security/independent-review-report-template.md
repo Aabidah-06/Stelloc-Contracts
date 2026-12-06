@@ -14,10 +14,10 @@ not author the reviewed implementation or its maintainer self-review.
 ## Immutable target
 
 - Repository: `Stellocation/Stelloc-Contracts`
-- Source commit: `576a32dbf6882422401a4f1a130ed771a0bef074`
-- Expected Wasm SHA-256: `a45158e8eb3a7b5dacfa00550f5a65e37aff02cc530d16a5abe87773bca2cd67`
+- Source commit: `8ccba261cd567df75bdf64633dde34416803d689`
+- Expected Wasm SHA-256: `54328f91525a66bedecc0b641da151c5a62eb37d015f67dcd09627b3641467ba`
 - Reproduced Wasm SHA-256:
-- Rust / Stellar CLI / Soroban SDK: `1.100.1` / `30.0.1` / `29.0.1`
+- Rust / Stellar CLI / Soroban SDK: `1.100.1` / `30.0.1` / `30.0.0`
 - Review environment:
 
 ## Method

@@ -12,7 +12,7 @@ The authoritative versions and artifact digest are in
 - Rust `1.100.1`, installed by `rust-toolchain.toml`.
 - Stellar CLI `30.0.1`; CI verifies the downloaded Linux archive against its
   published SHA-256 before installation.
-- Soroban SDK `29.0.1`, resolved by `Cargo.lock`.
+- Soroban SDK `30.0.0`, resolved by `Cargo.lock`.
 - Canonical Testnet passphrase: `Test SDF Network ; September 2015`.
 
 Run the complete preflight from a clean checkout:
