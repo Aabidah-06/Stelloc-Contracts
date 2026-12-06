@@ -1,0 +1,18 @@
+[advisories]
+# Both exceptions are confined to Soroban's native host/test dependency graph.
+# Neither crate is present in the wasm32v1-none contract graph. See the dated,
+# reproducible reachability assessment in docs/security/dependency-advisories.md.
+ignore = [
+    "RUSTSEC-2026-0387",
+    "RUSTSEC-2026-0620",
+]
+
+[output]
+# Continue surfacing ecosystem warnings without failing the build. Any warning
+# that reaches the deployed Wasm must be remediated or separately assessed.
+deny = []
+show_tree = true
+
+[yanked]
+enabled = true
+update_index = true
