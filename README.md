@@ -26,6 +26,43 @@ These controls do not prove the real-world purpose of a recipient's subsequent s
 
 Stelloc applies Soroban's programmable authorization and token interfaces to grant disbursement, restricted budgets and organisational finance. It demonstrates a reusable vault pattern in which application services cannot override financial policy, while Stellar provides settlement and public transaction evidence.
 
+## Contract state model
+
+The StellocVault uses persistent storage for allocations, payments and allowed-token records, and instance storage for the administrator and next payment ID. Storage access renews TTL using configured thresholds.
+
+| Record | Fields |
+| --- | --- |
+| AllocationPolicy | ID, owner, approver, refund address, token, per-payment limit, expiry ledger, allowed recipients |
+| Allocation | Policy fields plus current balance |
+| Payment | ID, allocation ID, recipient, amount, 32-byte reference, approved and executed flags |
+
+The limit is per payment, not cumulative. Requests do not reserve funds; execution rechecks the balance. The reference can associate external evidence but does not validate invoices.
+
+## Authorization and lifecycle
+
+| Operation | Authorization and conditions |
+| --- | --- |
+| initialize | Proposed administrator; one-time |
+| set_token_allowed | Stored administrator |
+| create_allocation | Owner; unique ID, approved token, positive limit, future expiry, 1–50 recipients and distinct approver |
+| deposit | Depositor; positive amount, unexpired allocation |
+| request_payment | Owner; valid recipient, amount, balance and expiry |
+| approve_payment | Designated approver; not already approved or expired |
+| execute_payment | Approved, unexecuted request; current policy checks |
+| reclaim_expired | Expired allocation, positive balance; fixed refund destination |
+
+At the expiry ledger itself spending remains possible; reclaim is available only after that ledger. Execution deducts the balance, marks the request executed and transfers tokens in the same invocation. Repeat execution is rejected.
+
+## Contract events
+
+AllocationCreated records the policy; FundsDeposited records funding; PaymentRequested, PaymentApproved and PaymentExecuted record the payment lifecycle; FundsReclaimed records the refund; TokenPolicyChanged records token admission decisions. The backend consumes these events for audit views.
+
+## Threat model and limitations
+
+The administrator has no exposed withdrawal, policy mutation or upgrade operation. The vault relies on reviewed token contracts and Stellar authorization. Distinct addresses do not prove distinct people; organisations must manage signer identities. The contract cannot verify delivery of goods or restrict a recipient's subsequent spending. Do not publish sensitive invoice or personal information on-chain.
+
+The Rust source contains unit tests alongside the implementation. Run the locked suite and release verification below. The documented December 6 rehearsal is isolated from the original Testnet vault; do not change application configuration without approved cutover. Independent review remains mandatory before Mainnet.
+
 ## Architecture and repositories
 
 | Repository | Responsibility |
