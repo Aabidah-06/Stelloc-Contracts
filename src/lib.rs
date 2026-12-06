@@ -7,6 +7,7 @@ use soroban_sdk::{
 const DAY_IN_LEDGERS: u32 = 17_280;
 const TTL_RENEWAL_THRESHOLD: u32 = DAY_IN_LEDGERS * 30;
 const TTL_RENEWAL_TARGET: u32 = DAY_IN_LEDGERS * 365;
+const MAX_ALLOWED_RECIPIENTS: u32 = 50;
 
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -32,6 +33,7 @@ pub enum Error {
     PaymentIdOverflow = 18,
     NoAllowedRecipients = 19,
     ExpiryNotInFuture = 20,
+    TooManyAllowedRecipients = 21,
 }
 
 #[contracttype]
@@ -212,6 +214,9 @@ impl StellocVault {
         }
         if policy.allowed_recipients.is_empty() {
             return Err(Error::NoAllowedRecipients);
+        }
+        if policy.allowed_recipients.len() > MAX_ALLOWED_RECIPIENTS {
+            return Err(Error::TooManyAllowedRecipients);
         }
         if policy.owner == policy.approver {
             return Err(Error::ApproverMustDifferFromOwner);
@@ -705,6 +710,24 @@ mod test {
                 allowed_recipients: recipients,
             }),
             Err(Ok(Error::ExpiryNotInFuture))
+        );
+
+        let mut excessive_recipients = Vec::new(&context.env);
+        for _ in 0..=MAX_ALLOWED_RECIPIENTS {
+            excessive_recipients.push_back(Address::generate(&context.env));
+        }
+        assert_eq!(
+            client.try_create_allocation(&AllocationPolicy {
+                id: 1,
+                owner: context.owner.clone(),
+                approver: context.approver.clone(),
+                refund_address: context.refund_address.clone(),
+                token: context.token.clone(),
+                per_payment_limit: 100,
+                expires_at_ledger: 100,
+                allowed_recipients: excessive_recipients,
+            }),
+            Err(Ok(Error::TooManyAllowedRecipients))
         );
     }
 
