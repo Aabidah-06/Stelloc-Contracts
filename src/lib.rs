@@ -163,13 +163,17 @@ impl StellocVault {
         if amount <= 0 {
             return Err(Error::InvalidAmount);
         }
+        let updated_balance = allocation
+            .balance
+            .checked_add(amount)
+            .ok_or(Error::InvalidAmount)?;
         from.require_auth();
         token::Client::new(&env, &allocation.token).transfer(
             &from,
             &env.current_contract_address(),
             &amount,
         );
-        allocation.balance += amount;
+        allocation.balance = updated_balance;
         Self::put_allocation(&env, &allocation);
         FundsDeposited {
             allocation_id,
@@ -568,6 +572,8 @@ mod test {
             Err(Ok(Error::PaymentNotApproved))
         );
         assert_eq!(client.get_allocation(&1).balance, 100);
+        assert_eq!(client.get_payment(&payment_id).approved, false);
+        assert_eq!(client.get_payment(&payment_id).executed, false);
         assert_eq!(token_client.balance(&context.contract_id), 100);
         assert_eq!(token_client.balance(&context.recipient), 0);
     }
@@ -617,6 +623,7 @@ mod test {
     fn an_approved_payment_cannot_settle_after_expiry() {
         let context = setup();
         let client = StellocVaultClient::new(&context.env, &context.contract_id);
+        let token_client = token::Client::new(&context.env, &context.token);
         create_allocation_with_expiry(&context, 1, 100, 10);
         deposit_into_allocation(&context, 1, 100);
         let payment_id = client.request_payment(
@@ -632,5 +639,194 @@ mod test {
             client.try_execute_payment(&payment_id),
             Err(Ok(Error::AllocationExpired))
         );
+        assert_eq!(client.get_allocation(&1).balance, 100);
+        assert_eq!(client.get_payment(&payment_id).approved, true);
+        assert_eq!(client.get_payment(&payment_id).executed, false);
+        assert_eq!(token_client.balance(&context.contract_id), 100);
+        assert_eq!(token_client.balance(&context.recipient), 0);
+    }
+
+    #[test]
+    fn rejected_requests_never_change_allocation_or_create_payment_state() {
+        struct RejectedCase {
+            limit: i128,
+            funded: i128,
+            amount: i128,
+            recipient_allowed: bool,
+            expired: bool,
+            expected: Error,
+        }
+
+        let cases = [
+            RejectedCase {
+                limit: 100,
+                funded: 100,
+                amount: 0,
+                recipient_allowed: true,
+                expired: false,
+                expected: Error::InvalidAmount,
+            },
+            RejectedCase {
+                limit: 100,
+                funded: 100,
+                amount: -1,
+                recipient_allowed: true,
+                expired: false,
+                expected: Error::InvalidAmount,
+            },
+            RejectedCase {
+                limit: 50,
+                funded: 100,
+                amount: 51,
+                recipient_allowed: true,
+                expired: false,
+                expected: Error::PaymentLimitExceeded,
+            },
+            RejectedCase {
+                limit: 100,
+                funded: 25,
+                amount: 26,
+                recipient_allowed: true,
+                expired: false,
+                expected: Error::InsufficientAllocationBalance,
+            },
+            RejectedCase {
+                limit: 100,
+                funded: 100,
+                amount: 50,
+                recipient_allowed: false,
+                expired: false,
+                expected: Error::RecipientNotAllowed,
+            },
+            RejectedCase {
+                limit: 100,
+                funded: 100,
+                amount: 50,
+                recipient_allowed: true,
+                expired: true,
+                expected: Error::AllocationExpired,
+            },
+        ];
+
+        for (index, case) in cases.iter().enumerate() {
+            let context = setup();
+            let client = StellocVaultClient::new(&context.env, &context.contract_id);
+            let token_client = token::Client::new(&context.env, &context.token);
+            create_allocation_with_expiry(&context, 1, case.limit, 10);
+            deposit_into_allocation(&context, 1, case.funded);
+            let original = client.get_allocation(&1);
+            let recipient = if case.recipient_allowed {
+                context.recipient.clone()
+            } else {
+                Address::generate(&context.env)
+            };
+            if case.expired {
+                context.env.ledger().set_sequence_number(11);
+            }
+
+            assert_eq!(
+                client.try_request_payment(
+                    &1,
+                    &recipient,
+                    &case.amount,
+                    &BytesN::from_array(&context.env, &[index as u8; 32]),
+                ),
+                Err(Ok(case.expected)),
+                "rejection case {index} returned the wrong policy error"
+            );
+            assert_eq!(
+                client.get_allocation(&1),
+                original,
+                "rejection case {index} changed allocation state"
+            );
+            assert_eq!(
+                token_client.balance(&context.contract_id),
+                case.funded,
+                "rejection case {index} changed vault tokens"
+            );
+            assert_eq!(
+                token_client.balance(&recipient),
+                0,
+                "rejection case {index} paid a recipient"
+            );
+            assert_eq!(
+                client.try_get_payment(&1),
+                Err(Ok(Error::PaymentNotFound)),
+                "rejection case {index} created payment state"
+            );
+        }
+    }
+
+    #[test]
+    fn deterministic_amount_matrix_enforces_balance_and_limit_boundaries() {
+        let limits = [1_i128, 2, 50, 99, 100, 200];
+        let amounts = [1_i128, 2, 50, 99, 100, 101];
+
+        for limit in limits {
+            for amount in amounts {
+                let context = setup();
+                let client = StellocVaultClient::new(&context.env, &context.contract_id);
+                create_allocation(&context, limit);
+                deposit_into_allocation(&context, 1, 100);
+                let result = client.try_request_payment(
+                    &1,
+                    &context.recipient,
+                    &amount,
+                    &BytesN::from_array(&context.env, &[7; 32]),
+                );
+
+                if amount <= limit && amount <= 100 {
+                    assert!(
+                        result.is_ok(),
+                        "amount {amount} within limit {limit} was rejected"
+                    );
+                } else if amount > limit {
+                    assert_eq!(result, Err(Ok(Error::PaymentLimitExceeded)));
+                } else {
+                    assert_eq!(result, Err(Ok(Error::InsufficientAllocationBalance)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn authorization_is_required_from_the_role_that_advances_each_state() {
+        let context = setup();
+        let client = StellocVaultClient::new(&context.env, &context.contract_id);
+        create_allocation(&context, 100);
+        assert_eq!(context.env.auths()[0].0, context.owner);
+
+        deposit_into_allocation(&context, 1, 100);
+        let payment_id = client.request_payment(
+            &1,
+            &context.recipient,
+            &40,
+            &BytesN::from_array(&context.env, &[8; 32]),
+        );
+        assert_eq!(context.env.auths()[0].0, context.owner);
+
+        client.approve_payment(&payment_id);
+        assert_eq!(context.env.auths()[0].0, context.approver);
+    }
+
+    #[test]
+    fn allocation_balance_cannot_overflow_on_deposit() {
+        let context = setup();
+        let client = StellocVaultClient::new(&context.env, &context.contract_id);
+        let asset = StellarAssetClient::new(&context.env, &context.token);
+        let token_client = token::Client::new(&context.env, &context.token);
+        let second_funder = Address::generate(&context.env);
+        create_allocation(&context, i128::MAX);
+        asset.mint(&context.owner, &i128::MAX);
+        client.deposit(&1, &context.owner, &i128::MAX);
+        asset.mint(&second_funder, &1);
+
+        assert_eq!(
+            client.try_deposit(&1, &second_funder, &1),
+            Err(Ok(Error::InvalidAmount))
+        );
+        assert_eq!(client.get_allocation(&1).balance, i128::MAX);
+        assert_eq!(token_client.balance(&context.contract_id), i128::MAX);
+        assert_eq!(token_client.balance(&second_funder), 1);
     }
 }
