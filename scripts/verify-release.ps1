@@ -17,6 +17,21 @@ try {
         mainnet = "Public Global Stellar Network ; September 2015"
     }
 
+    git cat-file -e "$($manifest.source_commit)^{commit}"
+    if ($LASTEXITCODE -ne 0) {
+        throw "Manifest source commit $($manifest.source_commit) is not available in this checkout."
+    }
+
+    git merge-base --is-ancestor $manifest.source_commit HEAD
+    if ($LASTEXITCODE -ne 0) {
+        throw "Manifest source commit $($manifest.source_commit) is not an ancestor of HEAD."
+    }
+
+    git diff --quiet $manifest.source_commit -- Cargo.toml Cargo.lock rust-toolchain.toml src
+    if ($LASTEXITCODE -ne 0) {
+        throw "Contract build inputs differ from manifest source commit $($manifest.source_commit). Freeze a new review target."
+    }
+
     $rustVersionOutput = (rustc --version | Out-String).Trim()
     if ($LASTEXITCODE -ne 0 -or $rustVersionOutput -notmatch "(?m)^rustc $([regex]::Escape($manifest.rust_version))\b") {
         throw "Expected Rust $($manifest.rust_version); received '$rustVersionOutput'."
@@ -51,6 +66,11 @@ try {
     cargo fmt --all -- --check
     if ($LASTEXITCODE -ne 0) {
         throw "Rust formatting verification failed."
+    }
+
+    cargo clippy --all-targets --all-features --locked -- -D warnings
+    if ($LASTEXITCODE -ne 0) {
+        throw "Clippy security/static analysis failed."
     }
 
     cargo test --locked
