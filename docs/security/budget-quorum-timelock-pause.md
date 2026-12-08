@@ -68,6 +68,9 @@ Relevant unit tests added in `src/lib.rs`:
 - `high_value_release_is_timelocked_at_exact_ledger_boundary`
 - `token_timelock_cancellation_and_two_party_emergency_pause`
 - `paused_vault_blocks_new_activity_but_expired_refunds_remain_callable`
+- `policy_cancellation_and_invalid_thresholds_are_fail_closed`
+- `guardian_bootstrap_rejects_same_key_and_reconfiguration`
+- `recipient_update_waits_for_all_requests_created_during_review`
 
 Run `scripts/verify-candidate.ps1` in the GitHub Actions PR workflow: secret scan, `cargo fmt --all -- --check`, locked Clippy with warnings denied, `cargo test --locked`, and locked Stellar Wasm build. This candidate script **does not** assert that its Wasm digest equals the historical `release/manifest.json`. The old frozen verification remains for historical main releases. Reproduce and independently audit the new final binary, update the release manifest from an approved review, and coordinate backend/frontend ABI changes **before** considering Mainnet cutover.
 

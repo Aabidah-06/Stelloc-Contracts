@@ -2164,6 +2164,12 @@ mod test {
             &1, &c.recipient, &1, &BytesN::from_array(&c.env, &[35; 32])),
             Err(Ok(Error::VaultPaused)));
         assert_eq!(vault.try_execute_payment(&pending), Err(Ok(Error::VaultPaused)));
+        assert_eq!(vault.try_create_allocation(&AllocationPolicy {
+            id: 2, owner: c.owner.clone(), approver: c.approver.clone(),
+            refund_address: c.refund_address.clone(), token: c.token.clone(),
+            per_payment_limit: 10, expires_at_ledger: 100,
+            allowed_recipients: Vec::from_array(&c.env, [c.recipient.clone()]),
+        }), Err(Ok(Error::VaultPaused)));
         assert_eq!(vault.get_allocation(&1).balance, 80);
         c.env.ledger().set_sequence_number(11);
         assert_eq!(vault.reclaim_expired(&1), 80);
@@ -2238,4 +2244,27 @@ mod test {
         assert_eq!(vault.try_configure_guardian(&Address::generate(&env)),
             Err(Ok(Error::GuardianAlreadyConfigured)));
     }
+
+    #[test]
+    fn recipient_update_waits_for_all_requests_created_during_review() {
+        let c = setup();
+        let vault = StellocVaultClient::new(&c.env, &c.contract_id);
+        create_allocation(&c, 100);
+        deposit_into_allocation(&c, 1, 50);
+        let next = Address::generate(&c.env);
+        let ready = vault.schedule_recipient_change(
+            &1, &Vec::from_array(&c.env, [next.clone()]));
+        let pending = vault.request_payment(
+            &1, &c.recipient, &20, &BytesN::from_array(&c.env, &[36; 32]));
+        c.env.ledger().set_sequence_number(ready);
+        assert_eq!(vault.try_apply_recipient_change(&1),
+            Err(Ok(Error::ReservationsOutstanding)));
+        assert_eq!(vault.get_allocation(&1).allowed_recipients,
+            Vec::from_array(&c.env, [c.recipient.clone()]));
+        vault.cancel_payment(&pending);
+        vault.apply_recipient_change(&1);
+        assert_eq!(vault.get_allocation(&1).allowed_recipients,
+            Vec::from_array(&c.env, [next]));
+    }
+
 }
