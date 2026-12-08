@@ -23,6 +23,10 @@ if ($record.independence_declared -cne $true -or
     [string]::IsNullOrWhiteSpace($record.report_url)) {
     throw "NO-GO: incomplete reviewer identity, independence declaration or signed report."
 }
+if ($null -eq $record.unresolved_critical -or
+    $null -eq $record.unresolved_high) {
+    throw "NO-GO: missing explicit audit findings counts."
+}
 if ([int]$record.unresolved_critical -ne 0 -or
     [int]$record.unresolved_high -ne 0) {
     throw "NO-GO: unresolved high or critical audit findings."

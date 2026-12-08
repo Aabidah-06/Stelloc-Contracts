@@ -1631,6 +1631,8 @@ mod test {
         let payment = client.request_payment(
             &1, &context.recipient, &30, &BytesN::from_array(&context.env, &[13; 32]));
         client.approve_payment(&payment);
+        let pending = client.request_payment(
+            &1, &context.recipient, &20, &BytesN::from_array(&context.env, &[15; 32]));
         let new_owner = Address::generate(&context.env);
         let new_approver = Address::generate(&context.env);
         client.rotate_allocation_roles(&1, &new_owner, &new_approver, &quorum(&context));
@@ -1640,6 +1642,7 @@ mod test {
         assert_eq!(allocation.refund_address, context.refund_address);
         assert_eq!(client.get_allocation(&1).balance, 100);
         assert_eq!(client.try_approve_payment(&payment), Err(Ok(Error::PaymentAlreadyApproved)));
+        assert_eq!(client.try_approve_payment(&pending), Err(Ok(Error::PaymentRevoked)));
         assert_eq!(client.try_execute_payment(&payment), Err(Ok(Error::PaymentRevoked)));
         assert_eq!(
             client.try_rotate_allocation_roles(&1, &new_owner, &new_owner, &quorum(&context)),
@@ -1695,6 +1698,8 @@ mod test {
         assert_eq!(client.get_allocation_state(&1), AllocationState::Configured);
         deposit_into_allocation(&context, 1, 50);
         assert_eq!(client.get_allocation_state(&1), AllocationState::Active);
+        client.pause_allocation(&1, &quorum(&context));
+        assert_eq!(client.get_allocation_state(&1), AllocationState::Paused);
         assert_eq!(
             client.try_close_allocation(&1),
             Err(Ok(Error::InsufficientAllocationBalance))
