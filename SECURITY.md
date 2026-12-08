@@ -22,9 +22,8 @@ paid bug bounty; do not test against Mainnet or move funds you do not own.
 
 ## Supported security target
 
-Only the audit candidate identified in
-[`docs/security/review-scope.md`](docs/security/review-scope.md) is in scope for
-Mainnet review. Existing Testnet deployments are demonstrations and must not
+The previously frozen candidate identified in
+[`docs/security/review-scope.md`](docs/security/review-scope.md) is a historical audit target; it does **not** cover the new multi-party governance and lifecycle source. Review the [new audit gate](docs/security/independent-audit-gate.md) and [threat model](docs/security/allocation-vault-threat-model.md). Existing Testnet deployments are demonstrations and must not
 be treated as production contracts.
 
 Issue #4 remains the Mainnet-blocking gate until a genuinely independent
