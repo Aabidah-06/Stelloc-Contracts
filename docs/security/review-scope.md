@@ -1,5 +1,7 @@
 # Independent Soroban security review scope
 
+> **Historical review target only.** The frozen source SHA and Wasm digest below predate the threshold-governance, role-rotation and lifecycle changes proposed for issues #10–14. They **must not** be used to attest to the new source. See [the new candidate audit gate](independent-audit-gate.md) and [threat model](allocation-vault-threat-model.md). An independent reviewer must establish and sign a fresh final source/Wasm pair.
+
 ## Status and immutable target
 
 | Field | Audit target |

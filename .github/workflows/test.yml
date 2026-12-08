@@ -2,7 +2,7 @@ name: Contract release assurance
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'feat/**']
   pull_request:
 
 permissions:
@@ -37,16 +37,16 @@ jobs:
           tar -xzf "/tmp/$archive" -C /tmp/stellar-cli
           sudo install -m 0755 /tmp/stellar-cli/stellar /usr/local/bin/stellar
           stellar --version
-      - name: Verify source, tests, network identity and reproducible Wasm
+      - name: Check candidate formatting, Clippy, tests and Wasm build
         shell: pwsh
-        run: ./scripts/verify-release.ps1 -Network testnet
-      - name: Publish the verified release artifact and manifest
+        run: ./scripts/verify-candidate.ps1
+      - name: Publish the unreviewed candidate Wasm (not for Mainnet)
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: stelloc-contract-${{ github.sha }}
+          name: stelloc-unaudited-testnet-candidate-${{ github.sha }}
           path: |
             target/wasm32v1-none/release/stelloc_contracts.wasm
-            release/manifest.json
+            docs/security/independent-audit-gate.md
           if-no-files-found: error
           retention-days: 30
 

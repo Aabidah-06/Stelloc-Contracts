@@ -2,7 +2,7 @@
 
 **Soroban vault infrastructure for programmable, purpose-bound treasury spending on Stellar.**
 
-Stelloc Contracts is the financial enforcement layer of Stelloc. It holds Stellar tokens in a vault and accounts for them through named allocations. Each allocation commits to an owner, a separate approver, permitted recipients, a payment limit, a ledger expiry and an immutable refund destination.
+Stelloc Contracts is the financial enforcement layer of Stelloc. It holds Stellar tokens in a vault and accounts for them through named allocations. Each allocation commits to an owner, a separate approver, permitted recipients, a payment limit, a ledger expiry and an immutable refund destination. Requester and approver keys can be rotated only by threshold governance; the original refund destination remains fixed.
 
 ## What the contracts solve
 
@@ -17,7 +17,7 @@ A transfer to an ordinary treasury account does not inherently restrict how the 
 | Independent approval | Owner and approver must be distinct; approval applies to the exact request. |
 | Spending policy | The vault checks limits, balance and expiry before settlement. |
 | Expiry recovery | Remaining funds return only to the precommitted refund destination. |
-| Token admission | The administrator controls which token contracts may back new allocations, not allocation spending. |
+| Token admission | A minimum two-party governance quorum controls which token contracts may back new allocations, not allocation spending. |
 | Auditability | Contract events provide public evidence of allocation and payment activity. |
 
 These controls do not prove the real-world purpose of a recipient's subsequent spending. They enforce the on-chain policy, not off-chain invoices or legal compliance.
@@ -28,7 +28,7 @@ Stelloc applies Soroban's programmable authorization and token interfaces to gra
 
 ## Contract state model
 
-The StellocVault uses persistent storage for allocations, payments and allowed-token records, and instance storage for the administrator and next payment ID. Storage access renews TTL using configured thresholds.
+The StellocVault uses persistent storage for allocations, payments, allowed-token records, role epochs and lifecycle states, and instance storage for bootstrap authorization, threshold governance and next payment ID. Storage access renews TTL using configured thresholds.
 
 | Record | Fields |
 | --- | --- |
@@ -36,14 +36,20 @@ The StellocVault uses persistent storage for allocations, payments and allowed-t
 | Allocation | Policy fields plus current balance |
 | Payment | ID, allocation ID, recipient, amount, 32-byte reference, approved and executed flags |
 
-The limit is per payment, not cumulative. Requests do not reserve funds; execution rechecks the balance. The reference can associate external evidence but does not validate invoices.
+The limit is per payment, not cumulative. Payment requests carry a role epoch and cannot execute after an allocation role rotation. Requests do not reserve funds; execution rechecks the balance. The reference can associate external evidence but does not validate invoices.
 
 ## Authorization and lifecycle
 
 | Operation | Authorization and conditions |
 | --- | --- |
-| initialize | Proposed administrator; one-time |
-| set_token_allowed | Stored administrator |
+| initialize | One-time bootstrap key; **cannot change token policy alone** |
+| configure_governance | Bootstrap key plus consent of every initial signer; minimum threshold 2 |
+| set_token_allowed | Threshold of distinct active governance signers |
+| rotate_governance | Old threshold plus consent of all new signers |
+| rotate_allocation_roles | Threshold governance and acceptance by both replacement roles; invalidates pending payment epochs |
+| pause_allocation / resume_allocation | Threshold governance; pause disables funding and settlement |
+| get_allocation_state / sync_allocation_state | Reads effective lifecycle; keeper sync emits expiry state event |
+| close_allocation | Owner, zero balance, valid transition |
 | create_allocation | Owner; unique ID, approved token, positive limit, future expiry, 1–50 recipients and distinct approver |
 | deposit | Depositor; positive amount, unexpired allocation |
 | request_payment | Owner; valid recipient, amount, balance and expiry |
@@ -59,7 +65,7 @@ AllocationCreated records the policy; FundsDeposited records funding; PaymentReq
 
 ## Threat model and limitations
 
-The administrator has no exposed withdrawal, policy mutation or upgrade operation. The vault relies on reviewed token contracts and Stellar authorization. Distinct addresses do not prove distinct people; organisations must manage signer identities. The contract cannot verify delivery of goods or restrict a recipient's subsequent spending. Do not publish sensitive invoice or personal information on-chain.
+Governance has no exposed withdrawal or upgrade operation. A quorum may change **future token admission**, rotate roles/signers, or pause/resume active allocations; neither governance nor rotating roles can redirect a committed refund. The vault relies on reviewed token contracts and Stellar authorization. Distinct addresses do not prove distinct people; organisations must manage signer identities. The contract cannot verify delivery of goods or restrict a recipient's subsequent spending. Do not publish sensitive invoice or personal information on-chain.
 
 The Rust source contains unit tests alongside the implementation. Run the locked suite and release verification below. The documented December 6 rehearsal is isolated from the original Testnet vault; do not change application configuration without approved cutover. Independent review remains mandatory before Mainnet.
 
@@ -117,8 +123,7 @@ and signs user transactions. Neither can bypass the contract's rules.
 - `reclaim_expired`: atomically returns the complete unspent balance to the
   immutable refund address after expiry.
 
-The administrator cannot move allocation funds, approve payments, pause the
-contract, modify an existing policy, or upgrade its Wasm.
+A single bootstrap administrator cannot change token policy after initialization. A threshold quorum may pause an allocation and rotate requester/approver keys, but it cannot move funds, redirect the immutable refund address or upgrade Wasm.
 
 ## Local development
 
@@ -142,10 +147,17 @@ and event evidence is recorded in
 [`docs/deployments/testnet.md`](docs/deployments/testnet.md). Never use or
 record production treasury keys during development.
 
+## Threshold governance, emergency rotation and lifecycle candidate
+
+This contributor candidate introduces 2+-signer threshold approvals, governance signer rotation, quorum-authorized owner/approver replacement, invalidation of pre-rotation unexecuted payment requests, allocation pause/resume and explicit `Created → Configured → Funded → Active → Paused/Expired → Closed/Refunded` lifecycle states.
+
+**Breaking ABI:** `set_token_allowed` now accepts `approvals: Vec<Address>`; setup also requires `configure_governance` before token admission. Existing Testnet deployments keep their old ABI and **are not automatically upgraded**. The current pinned `release/manifest.json` belongs to an older frozen candidate; it is **not** a signed artifact for this change.
+
+For the security model and incident procedures, see [threat model](docs/security/allocation-vault-threat-model.md), [key recovery and lifecycle](docs/security/allocation-lifecycle-and-key-recovery.md), and [external audit gate](docs/security/independent-audit-gate.md). A passing mutable-candidate CI build does not authorize Mainnet or replace an independent audit.
+
 ## Security review
 
-Read [SECURITY.md](SECURITY.md) before reporting a vulnerability. The frozen
-independent-review target, trust model and required review questions are in
+Read [SECURITY.md](SECURITY.md) before reporting a vulnerability. The **historical** frozen independent-review target, trust model and review questions are in
 [`docs/security/review-scope.md`](docs/security/review-scope.md). The maintainer
 self-review does not satisfy the independent Mainnet gate: issue #4 remains
 blocked until a separate reviewer signs the completed report and all critical

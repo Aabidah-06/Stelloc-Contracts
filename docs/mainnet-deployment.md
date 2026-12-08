@@ -20,6 +20,8 @@ handle and approval must be added to the release-specific deployment record
 before funds or application traffic are enabled. Missing peer approval is an
 automatic **NO-GO**.
 
+**New-candidate blocker:** The allocation governance/lifecycle implementation is not covered by the historical manifest or historical review scope. [Issue #11's independent reviewer gate](security/independent-audit-gate.md) remains a separate mandatory **NO-GO** until a fresh signed, digest-bound attestation exists and clients are upgraded for its changed ABI.
+
 ## Gate 1: freeze and reproduce the release
 
 - [ ] An independent Soroban reviewer has signed the report for the exact
