@@ -29,3 +29,7 @@ be treated as production contracts.
 
 Issue #4 remains the Mainnet-blocking gate until a genuinely independent
 reviewer signs a report with no unresolved critical or high findings.
+
+## Current unreviewed security candidate
+
+Issues #15–#19 modify allocation accounting, approval quorum, recipient rules, privileged timelocks and emergency pause. The frozen review scope/digest belong to an older candidate and **do not cover these changes**. Treat this source as Testnet evaluation only pending a fresh independent audit of its final commit and Wasm. Review [the design and threat-boundary notes](docs/security/budget-quorum-timelock-pause.md).

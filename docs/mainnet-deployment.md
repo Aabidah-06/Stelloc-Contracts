@@ -20,6 +20,8 @@ handle and approval must be added to the release-specific deployment record
 before funds or application traffic are enabled. Missing peer approval is an
 automatic **NO-GO**.
 
+**Current candidate NO-GO:** Issues #15–#19 change the vault's code, ABI, accounting and governance trust boundaries. The historical pinned Wasm and prior review scope are not evidence for this candidate. Before Mainnet, complete independent security review, freeze a new source/Wasm digest, retest Testnet end-to-end and coordinate backend/frontend API migration. See [candidate design](security/budget-quorum-timelock-pause.md).
+
 ## Gate 1: freeze and reproduce the release
 
 - [ ] An independent Soroban reviewer has signed the report for the exact

@@ -33,3 +33,7 @@ report required by issue #4.
 No maintainer-identified critical or high finding remains unresolved in the
 audit candidate. That statement is not independent assurance and cannot close
 issue #4.
+
+## Candidate controls (issues #15–#19)
+
+The older self-review describes a contract without reservations, approval-quorum configuration, or pause support. The proposed changes introduce those controls; review [their invariants and residual risks](budget-quorum-timelock-pause.md). This note is **not** an audit attestation or a claim of vulnerability remediation on deployed contracts.

@@ -2,7 +2,7 @@ name: Contract release assurance
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'feat/**']
   pull_request:
 
 permissions:
@@ -37,10 +37,16 @@ jobs:
           tar -xzf "/tmp/$archive" -C /tmp/stellar-cli
           sudo install -m 0755 /tmp/stellar-cli/stellar /usr/local/bin/stellar
           stellar --version
-      - name: Verify source, tests, network identity and reproducible Wasm
+      - name: Verify frozen main release source and exact Wasm digest
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         shell: pwsh
         run: ./scripts/verify-release.ps1 -Network testnet
+      - name: Verify mutable contributor candidate (format, Clippy, tests, Wasm)
+        if: github.event_name == 'pull_request' || github.ref != 'refs/heads/main'
+        shell: pwsh
+        run: ./scripts/verify-candidate.ps1
       - name: Publish the verified release artifact and manifest
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: stelloc-contract-${{ github.sha }}
@@ -49,6 +55,14 @@ jobs:
             release/manifest.json
           if-no-files-found: error
           retention-days: 30
+      - name: Upload candidate Wasm for external review (NOT release-certified)
+        if: github.event_name == 'pull_request' || github.ref != 'refs/heads/main'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: stelloc-unaudited-candidate-${{ github.sha }}
+          path: target/wasm32v1-none/release/stelloc_contracts.wasm
+          if-no-files-found: error
+          retention-days: 14
 
   dependency-audit:
     runs-on: ubuntu-latest

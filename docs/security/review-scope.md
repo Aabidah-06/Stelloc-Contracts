@@ -1,5 +1,7 @@
 # Independent Soroban security review scope
 
+> **Historical frozen review target only.** Its source commit and Wasm digest predate the new issues #15–#19 controls and must not be attributed to this candidate. Re-freeze and independently audit the final new source and Wasm. See [candidate design](budget-quorum-timelock-pause.md).
+
 ## Status and immutable target
 
 | Field | Audit target |

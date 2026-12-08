@@ -8,6 +8,9 @@ const DAY_IN_LEDGERS: u32 = 17_280;
 const TTL_RENEWAL_THRESHOLD: u32 = DAY_IN_LEDGERS * 30;
 const TTL_RENEWAL_TARGET: u32 = DAY_IN_LEDGERS * 365;
 const MAX_ALLOWED_RECIPIENTS: u32 = 50;
+const MAX_APPROVERS: u32 = 10;
+const MIN_GOVERNANCE_DELAY: u32 = 10;
+const MIN_HIGH_VALUE_DELAY: u32 = 5;
 
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -34,6 +37,28 @@ pub enum Error {
     NoAllowedRecipients = 19,
     ExpiryNotInFuture = 20,
     TooManyAllowedRecipients = 21,
+    DuplicateRecipient = 22,
+    InvalidRecipient = 23,
+    ReservationsOutstanding = 24,
+    BudgetInvariantViolation = 25,
+    PaymentCancelled = 26,
+    PaymentAlreadyCancelled = 27,
+    GuardianNotConfigured = 28,
+    GuardianAlreadyConfigured = 29,
+    GuardianMustDiffer = 30,
+    ChangeNotScheduled = 31,
+    ChangeTimelocked = 32,
+    ScheduleOverflow = 33,
+    VaultPaused = 34,
+    VaultAlreadyPaused = 35,
+    VaultNotPaused = 36,
+    InvalidApprovalPolicy = 37,
+    ApproverNotAllowed = 38,
+    DuplicateApproval = 39,
+    RequesterCannotApprove = 40,
+    ApprovalSnapshotNotFound = 41,
+    PaymentTimelocked = 42,
+    PolicyAlreadyScheduled = 43,
 }
 
 #[contracttype]
@@ -44,6 +69,16 @@ pub enum DataKey {
     Payment(u64),
     NextPaymentId,
     AllowedToken(Address),
+    Guardian,
+    VaultPaused,
+    ScheduledTokenChange(Address),
+    Accounting(u64),
+    RecipientPolicyVersion(u64),
+    ScheduledRecipients(u64),
+    ApprovalPolicy(u64),
+    ScheduledApprovalPolicy(u64),
+    PaymentApproval(u64),
+    CancelledPayment(u64),
 }
 
 #[contracttype]
@@ -83,6 +118,141 @@ pub struct Payment {
     pub reference: soroban_sdk::BytesN<32>,
     pub approved: bool,
     pub executed: bool,
+}
+
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AllocationAccounting {
+    pub funded: i128,
+    pub reserved: i128,
+    pub approved: i128,
+    pub spent: i128,
+    pub refunded: i128,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ApprovalPolicy {
+    pub approvers: Vec<Address>,
+    pub threshold: u32,
+    pub high_value_from: i128,
+    pub high_value_delay: u32,
+    pub version: u64,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PaymentApproval {
+    pub approvers: Vec<Address>,
+    pub threshold: u32,
+    pub approved_by: Vec<Address>,
+    pub ready_at_ledger: u32,
+    pub policy_version: u64,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ScheduledTokenChange {
+    pub allowed: bool,
+    pub execute_at_ledger: u32,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ScheduledRecipientChange {
+    pub recipients: Vec<Address>,
+    pub execute_at_ledger: u32,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ScheduledApprovalChange {
+    pub policy: ApprovalPolicy,
+    pub execute_at_ledger: u32,
+}
+
+#[contractevent]
+pub struct GuardianConfigured {
+    pub admin: Address,
+    pub guardian: Address,
+}
+
+#[contractevent]
+pub struct TokenChangeScheduled {
+    #[topic]
+    pub token: Address,
+    pub allowed: bool,
+    pub execute_at_ledger: u32,
+}
+
+#[contractevent]
+pub struct TokenChangeCancelled {
+    #[topic]
+    pub token: Address,
+}
+
+#[contractevent]
+pub struct AllocationPolicyChangeCancelled {
+    #[topic]
+    pub allocation_id: u64,
+    pub change_type: u32,
+}
+
+#[contractevent]
+pub struct RecipientChangeScheduled {
+    #[topic]
+    pub allocation_id: u64,
+    pub execute_at_ledger: u32,
+}
+
+#[contractevent]
+pub struct RecipientsChanged {
+    #[topic]
+    pub allocation_id: u64,
+    pub version: u64,
+    pub recipients: Vec<Address>,
+}
+
+#[contractevent]
+pub struct ApprovalChangeScheduled {
+    #[topic]
+    pub allocation_id: u64,
+    pub execute_at_ledger: u32,
+}
+
+#[contractevent]
+pub struct ApprovalPolicyChanged {
+    #[topic]
+    pub allocation_id: u64,
+    pub version: u64,
+    pub threshold: u32,
+    pub high_value_from: i128,
+    pub high_value_delay: u32,
+}
+
+#[contractevent]
+pub struct PaymentApprovalRecorded {
+    #[topic]
+    pub payment_id: u64,
+    pub approver: Address,
+    pub count: u32,
+    pub threshold: u32,
+}
+
+#[contractevent]
+pub struct PaymentCancelledEvent {
+    #[topic]
+    pub payment_id: u64,
+    pub allocation_id: u64,
+    pub amount: i128,
+}
+
+#[contractevent]
+pub struct VaultPauseChanged {
+    pub paused: bool,
+    pub admin: Address,
+    pub guardian: Address,
 }
 
 #[contractevent]
@@ -170,10 +340,289 @@ impl StellocVault {
         Ok(())
     }
 
-    pub fn set_token_allowed(env: Env, token: Address, allowed: bool) -> Result<(), Error> {
+
+    /// A second independently controlled key must accept the guardian role.
+    pub fn configure_guardian(env: Env, guardian: Address) -> Result<(), Error> {
         Self::bump_instance_ttl(&env);
         let admin = Self::require_initialized(&env)?;
+        if env.storage().instance().has(&DataKey::Guardian) {
+            return Err(Error::GuardianAlreadyConfigured);
+        }
+        if guardian == admin {
+            return Err(Error::GuardianMustDiffer);
+        }
         admin.require_auth();
+        guardian.require_auth();
+        env.storage().instance().set(&DataKey::Guardian, &guardian);
+        GuardianConfigured { admin, guardian }.publish(&env);
+        Ok(())
+    }
+
+    pub fn vault_paused(env: Env) -> bool {
+        Self::bump_instance_ttl(&env);
+        env.storage().instance().get(&DataKey::VaultPaused).unwrap_or(false)
+    }
+
+    /// Dual authorization is mandatory both for pause and unpause.
+    pub fn emergency_pause(env: Env) -> Result<(), Error> {
+        Self::bump_instance_ttl(&env);
+        let (admin, guardian) = Self::require_dual_authorization(&env)?;
+        if Self::vault_paused(env.clone()) {
+            return Err(Error::VaultAlreadyPaused);
+        }
+        env.storage().instance().set(&DataKey::VaultPaused, &true);
+        VaultPauseChanged { paused: true, admin, guardian }.publish(&env);
+        Ok(())
+    }
+
+    pub fn emergency_unpause(env: Env) -> Result<(), Error> {
+        Self::bump_instance_ttl(&env);
+        let (admin, guardian) = Self::require_dual_authorization(&env)?;
+        if !Self::vault_paused(env.clone()) {
+            return Err(Error::VaultNotPaused);
+        }
+        env.storage().instance().set(&DataKey::VaultPaused, &false);
+        VaultPauseChanged { paused: false, admin, guardian }.publish(&env);
+        Ok(())
+    }
+
+    /// The existing token-policy entry point cannot run without an earlier
+    /// jointly authorized schedule that has completed its minimum delay.
+    pub fn schedule_token_change(env: Env, token: Address, allowed: bool)
+        -> Result<u32, Error> {
+        Self::bump_instance_ttl(&env);
+        Self::ensure_not_paused(&env)?;
+        Self::require_dual_authorization(&env)?;
+        let key = DataKey::ScheduledTokenChange(token.clone());
+        if env.storage().persistent().has(&key) {
+            return Err(Error::PolicyAlreadyScheduled);
+        }
+        let execute_at_ledger = Self::schedule_after(&env, MIN_GOVERNANCE_DELAY)?;
+        env.storage().persistent().set(&key,
+            &ScheduledTokenChange { allowed, execute_at_ledger });
+        Self::bump_persistent_ttl(&env, &key);
+        TokenChangeScheduled { token, allowed, execute_at_ledger }.publish(&env);
+        Ok(execute_at_ledger)
+    }
+
+    pub fn cancel_token_change(env: Env, token: Address) -> Result<(), Error> {
+        Self::bump_instance_ttl(&env);
+        Self::require_dual_authorization(&env)?;
+        let key = DataKey::ScheduledTokenChange(token.clone());
+        if !env.storage().persistent().has(&key) {
+            return Err(Error::ChangeNotScheduled);
+        }
+        env.storage().persistent().remove(&key);
+        TokenChangeCancelled { token }.publish(&env);
+        Ok(())
+    }
+
+    pub fn schedule_recipient_change(env: Env, id: u64, recipients: Vec<Address>)
+        -> Result<u32, Error> {
+        Self::bump_instance_ttl(&env);
+        Self::ensure_not_paused(&env)?;
+        let allocation = Self::get_allocation(env.clone(), id)?;
+        allocation.owner.require_auth();
+        allocation.approver.require_auth();
+        Self::validate_recipients(
+            &env, &recipients, &allocation.owner, &allocation.approver)?;
+        Self::ensure_no_reservations(&env, &allocation)?;
+        if env.ledger().sequence() > allocation.expires_at_ledger {
+            return Err(Error::AllocationExpired);
+        }
+        let key = DataKey::ScheduledRecipients(id);
+        if env.storage().persistent().has(&key) {
+            return Err(Error::PolicyAlreadyScheduled);
+        }
+        let execute_at_ledger = Self::schedule_after(&env, MIN_GOVERNANCE_DELAY)?;
+        env.storage().persistent().set(&key,
+            &ScheduledRecipientChange { recipients, execute_at_ledger });
+        Self::bump_persistent_ttl(&env, &key);
+        RecipientChangeScheduled { allocation_id: id, execute_at_ledger }.publish(&env);
+        Ok(execute_at_ledger)
+    }
+
+    pub fn apply_recipient_change(env: Env, id: u64) -> Result<(), Error> {
+        Self::bump_instance_ttl(&env);
+        Self::ensure_not_paused(&env)?;
+        let mut allocation = Self::get_allocation(env.clone(), id)?;
+        allocation.owner.require_auth();
+        allocation.approver.require_auth();
+        Self::ensure_no_reservations(&env, &allocation)?;
+        if env.ledger().sequence() > allocation.expires_at_ledger {
+            return Err(Error::AllocationExpired);
+        }
+        let key = DataKey::ScheduledRecipients(id);
+        let schedule: ScheduledRecipientChange =
+            env.storage().persistent().get(&key).ok_or(Error::ChangeNotScheduled)?;
+        Self::require_ready(&env, schedule.execute_at_ledger)?;
+        Self::validate_recipients(
+            &env, &schedule.recipients, &allocation.owner, &allocation.approver)?;
+        let version_key = DataKey::RecipientPolicyVersion(id);
+        let previous: u64 = env.storage().persistent().get(&version_key).unwrap_or(1);
+        let version = previous.checked_add(1).ok_or(Error::ScheduleOverflow)?;
+        allocation.allowed_recipients = schedule.recipients.clone();
+        Self::put_allocation(&env, &allocation);
+        env.storage().persistent().set(&version_key, &version);
+        Self::bump_persistent_ttl(&env, &version_key);
+        env.storage().persistent().remove(&key);
+        RecipientsChanged { allocation_id: id, version,
+            recipients: schedule.recipients }.publish(&env);
+        Ok(())
+    }
+
+    /// Both existing independent actors may cancel a pending rule change.
+    pub fn cancel_recipient_change(env: Env, id: u64) -> Result<(), Error> {
+        Self::bump_instance_ttl(&env);
+        let allocation = Self::get_allocation(env.clone(), id)?;
+        allocation.owner.require_auth();
+        allocation.approver.require_auth();
+        let key = DataKey::ScheduledRecipients(id);
+        if !env.storage().persistent().has(&key) {
+            return Err(Error::ChangeNotScheduled);
+        }
+        env.storage().persistent().remove(&key);
+        AllocationPolicyChangeCancelled { allocation_id: id, change_type: 1 }.publish(&env);
+        Ok(())
+    }
+
+    pub fn schedule_approval_policy(env: Env, id: u64, proposed: ApprovalPolicy)
+        -> Result<u32, Error> {
+        Self::bump_instance_ttl(&env);
+        Self::ensure_not_paused(&env)?;
+        let allocation = Self::get_allocation(env.clone(), id)?;
+        allocation.owner.require_auth();
+        allocation.approver.require_auth();
+        Self::validate_approval_policy(&allocation.owner, &proposed)?;
+        if env.ledger().sequence() > allocation.expires_at_ledger {
+            return Err(Error::AllocationExpired);
+        }
+        let key = DataKey::ScheduledApprovalPolicy(id);
+        if env.storage().persistent().has(&key) {
+            return Err(Error::PolicyAlreadyScheduled);
+        }
+        let execute_at_ledger = Self::schedule_after(&env, MIN_GOVERNANCE_DELAY)?;
+        env.storage().persistent().set(&key,
+            &ScheduledApprovalChange { policy: proposed, execute_at_ledger });
+        Self::bump_persistent_ttl(&env, &key);
+        ApprovalChangeScheduled { allocation_id: id, execute_at_ledger }.publish(&env);
+        Ok(execute_at_ledger)
+    }
+
+    pub fn apply_approval_policy(env: Env, id: u64) -> Result<(), Error> {
+        Self::bump_instance_ttl(&env);
+        Self::ensure_not_paused(&env)?;
+        let allocation = Self::get_allocation(env.clone(), id)?;
+        allocation.owner.require_auth();
+        allocation.approver.require_auth();
+        if env.ledger().sequence() > allocation.expires_at_ledger {
+            return Err(Error::AllocationExpired);
+        }
+        let key = DataKey::ScheduledApprovalPolicy(id);
+        let scheduled: ScheduledApprovalChange =
+            env.storage().persistent().get(&key).ok_or(Error::ChangeNotScheduled)?;
+        Self::require_ready(&env, scheduled.execute_at_ledger)?;
+        let previous = Self::get_approval_policy(&env, &allocation)?;
+        let next_version = previous.version.checked_add(1).ok_or(Error::ScheduleOverflow)?;
+        let mut policy = scheduled.policy;
+        policy.version = next_version;
+        Self::validate_approval_policy(&allocation.owner, &policy)?;
+        for signer in policy.approvers.iter() {
+            if signer != allocation.approver {
+                signer.require_auth();
+            }
+        }
+        let policy_key = DataKey::ApprovalPolicy(id);
+        env.storage().persistent().set(&policy_key, &policy);
+        Self::bump_persistent_ttl(&env, &policy_key);
+        env.storage().persistent().remove(&key);
+        ApprovalPolicyChanged { allocation_id: id, version: next_version,
+            threshold: policy.threshold, high_value_from: policy.high_value_from,
+            high_value_delay: policy.high_value_delay }.publish(&env);
+        Ok(())
+    }
+
+    pub fn cancel_approval_policy(env: Env, id: u64) -> Result<(), Error> {
+        Self::bump_instance_ttl(&env);
+        let allocation = Self::get_allocation(env.clone(), id)?;
+        allocation.owner.require_auth();
+        allocation.approver.require_auth();
+        let key = DataKey::ScheduledApprovalPolicy(id);
+        if !env.storage().persistent().has(&key) {
+            return Err(Error::ChangeNotScheduled);
+        }
+        env.storage().persistent().remove(&key);
+        AllocationPolicyChangeCancelled { allocation_id: id, change_type: 2 }.publish(&env);
+        Ok(())
+    }
+
+    pub fn get_allocation_accounting(env: Env, id: u64) -> Result<AllocationAccounting, Error> {
+        Self::bump_instance_ttl(&env);
+        let allocation = Self::get_allocation(env.clone(), id)?;
+        let accounting = Self::get_accounting(&env, id)?;
+        Self::check_accounting(&accounting, allocation.balance)?;
+        Ok(accounting)
+    }
+
+    pub fn get_approval_policy_for(env: Env, id: u64) -> Result<ApprovalPolicy, Error> {
+        Self::bump_instance_ttl(&env);
+        let allocation = Self::get_allocation(env.clone(), id)?;
+        Self::get_approval_policy(&env, &allocation)
+    }
+
+    pub fn get_payment_approvals(env: Env, id: u64) -> Result<PaymentApproval, Error> {
+        Self::bump_instance_ttl(&env);
+        Self::get_payment(env.clone(), id)?;
+        Self::get_payment_approval(&env, id)
+    }
+
+    pub fn approve_payment_by(env: Env, payment_id: u64, approver: Address)
+        -> Result<(), Error> {
+        Self::approve_as(env, payment_id, approver)
+    }
+
+    pub fn cancel_payment(env: Env, payment_id: u64) -> Result<(), Error> {
+        Self::bump_instance_ttl(&env);
+        let payment = Self::get_payment(env.clone(), payment_id)?;
+        if payment.executed {
+            return Err(Error::PaymentAlreadyExecuted);
+        }
+        let allocation = Self::get_allocation(env.clone(), payment.allocation_id)?;
+        allocation.owner.require_auth();
+        if env.ledger().sequence() > allocation.expires_at_ledger {
+            return Err(Error::AllocationExpired);
+        }
+        let key = DataKey::CancelledPayment(payment_id);
+        if env.storage().persistent().has(&key) {
+            return Err(Error::PaymentAlreadyCancelled);
+        }
+        let mut accounting = Self::get_accounting(&env, payment.allocation_id)?;
+        accounting.reserved = accounting.reserved.checked_sub(payment.amount)
+            .ok_or(Error::BudgetInvariantViolation)?;
+        if payment.approved {
+            accounting.approved = accounting.approved.checked_sub(payment.amount)
+                .ok_or(Error::BudgetInvariantViolation)?;
+        }
+        Self::put_accounting(&env, &allocation, &accounting)?;
+        env.storage().persistent().set(&key, &true);
+        Self::bump_persistent_ttl(&env, &key);
+        PaymentCancelledEvent { payment_id,
+            allocation_id: payment.allocation_id, amount: payment.amount }.publish(&env);
+        Ok(())
+    }
+
+    pub fn set_token_allowed(env: Env, token: Address, allowed: bool) -> Result<(), Error> {
+        Self::bump_instance_ttl(&env);
+        Self::ensure_not_paused(&env)?;
+        let (admin, _) = Self::require_dual_authorization(&env)?;
+        let schedule_key = DataKey::ScheduledTokenChange(token.clone());
+        let scheduled: ScheduledTokenChange = env.storage().persistent().get(&schedule_key)
+            .ok_or(Error::ChangeNotScheduled)?;
+        if scheduled.allowed != allowed {
+            return Err(Error::ChangeNotScheduled);
+        }
+        Self::require_ready(&env, scheduled.execute_at_ledger)?;
+        env.storage().persistent().remove(&schedule_key);
         let key = DataKey::AllowedToken(token.clone());
         if allowed {
             env.storage().persistent().set(&key, &true);
@@ -198,6 +647,7 @@ impl StellocVault {
     pub fn create_allocation(env: Env, policy: AllocationPolicy) -> Result<(), Error> {
         Self::bump_instance_ttl(&env);
         Self::require_initialized(&env)?;
+        Self::ensure_not_paused(&env)?;
         policy.owner.require_auth();
         if env
             .storage()
@@ -212,15 +662,12 @@ impl StellocVault {
         if policy.expires_at_ledger <= env.ledger().sequence() {
             return Err(Error::ExpiryNotInFuture);
         }
-        if policy.allowed_recipients.is_empty() {
-            return Err(Error::NoAllowedRecipients);
-        }
-        if policy.allowed_recipients.len() > MAX_ALLOWED_RECIPIENTS {
-            return Err(Error::TooManyAllowedRecipients);
-        }
         if policy.owner == policy.approver {
             return Err(Error::ApproverMustDifferFromOwner);
         }
+        Self::validate_recipients(
+            &env, &policy.allowed_recipients, &policy.owner, &policy.approver,
+        )?;
         if !Self::token_is_allowed(&env, &policy.token) {
             return Err(Error::TokenNotAllowed);
         }
@@ -237,6 +684,19 @@ impl StellocVault {
             allowed_recipients: policy.allowed_recipients.clone(),
         };
         Self::put_allocation(&env, &allocation);
+        Self::put_accounting(&env, &allocation, &AllocationAccounting {
+            funded: 0, reserved: 0, approved: 0, spent: 0, refunded: 0,
+        })?;
+        let policy_key = DataKey::ApprovalPolicy(policy.id);
+        env.storage().persistent().set(&policy_key, &ApprovalPolicy {
+            approvers: Vec::from_array(&env, [policy.approver.clone()]),
+            threshold: 1, high_value_from: i128::MAX,
+            high_value_delay: 0, version: 1,
+        });
+        Self::bump_persistent_ttl(&env, &policy_key);
+        let recipient_version_key = DataKey::RecipientPolicyVersion(policy.id);
+        env.storage().persistent().set(&recipient_version_key, &1_u64);
+        Self::bump_persistent_ttl(&env, &recipient_version_key);
         AllocationCreated {
             allocation_id: policy.id,
             owner: policy.owner,
@@ -253,6 +713,7 @@ impl StellocVault {
 
     pub fn deposit(env: Env, allocation_id: u64, from: Address, amount: i128) -> Result<(), Error> {
         Self::bump_instance_ttl(&env);
+        Self::ensure_not_paused(&env)?;
         let mut allocation = Self::get_allocation(env.clone(), allocation_id)?;
         if amount <= 0 {
             return Err(Error::InvalidAmount);
@@ -264,8 +725,11 @@ impl StellocVault {
             .balance
             .checked_add(amount)
             .ok_or(Error::InvalidAmount)?;
+        let mut accounting = Self::get_accounting(&env, allocation_id)?;
+        accounting.funded = accounting.funded.checked_add(amount).ok_or(Error::InvalidAmount)?;
         from.require_auth();
         allocation.balance = updated_balance;
+        Self::put_accounting(&env, &allocation, &accounting)?;
         Self::put_allocation(&env, &allocation);
         let contract_address = env.current_contract_address();
         token::Client::new(&env, &allocation.token).transfer(&from, &contract_address, &amount);
@@ -287,9 +751,10 @@ impl StellocVault {
         reference: soroban_sdk::BytesN<32>,
     ) -> Result<u64, Error> {
         Self::bump_instance_ttl(&env);
+        Self::ensure_not_paused(&env)?;
         let allocation = Self::get_allocation(env.clone(), allocation_id)?;
         allocation.owner.require_auth();
-        Self::validate_payment(&env, &allocation, &recipient, amount)?;
+        Self::validate_payment(&env, &allocation, &recipient, amount, true)?;
 
         let payment_id = env
             .storage()
@@ -306,6 +771,24 @@ impl StellocVault {
             approved: false,
             executed: false,
         };
+        let mut accounting = Self::get_accounting(&env, allocation_id)?;
+        accounting.reserved = accounting.reserved.checked_add(amount)
+            .ok_or(Error::BudgetInvariantViolation)?;
+        Self::put_accounting(&env, &allocation, &accounting)?;
+        let policy = Self::get_approval_policy(&env, &allocation)?;
+        let ready_at_ledger = if amount >= policy.high_value_from
+            && policy.high_value_delay > 0 {
+            Self::schedule_after(&env, policy.high_value_delay)?
+        } else {
+            env.ledger().sequence()
+        };
+        Self::put_payment_approval(&env, payment_id, &PaymentApproval {
+            approvers: policy.approvers,
+            threshold: policy.threshold,
+            approved_by: Vec::new(&env),
+            ready_at_ledger,
+            policy_version: policy.version,
+        });
         Self::put_payment(&env, &payment);
         env.storage()
             .instance()
@@ -321,31 +804,19 @@ impl StellocVault {
         Ok(payment_id)
     }
 
+    /// Compatibility helper for single-approver allocations. Multi-party
+    /// approvals use approve_payment_by with an explicit signer.
     pub fn approve_payment(env: Env, payment_id: u64) -> Result<(), Error> {
-        Self::bump_instance_ttl(&env);
-        let mut payment = Self::get_payment(env.clone(), payment_id)?;
-        if payment.approved {
-            return Err(Error::PaymentAlreadyApproved);
-        }
+        let payment = Self::get_payment(env.clone(), payment_id)?;
         let allocation = Self::get_allocation(env.clone(), payment.allocation_id)?;
-        if env.ledger().sequence() > allocation.expires_at_ledger {
-            return Err(Error::AllocationExpired);
-        }
-        allocation.approver.require_auth();
-        payment.approved = true;
-        Self::put_payment(&env, &payment);
-        PaymentApproved {
-            payment_id,
-            allocation_id: payment.allocation_id,
-            approver: allocation.approver,
-        }
-        .publish(&env);
-        Ok(())
+        Self::approve_as(env, payment_id, allocation.approver)
     }
 
     pub fn execute_payment(env: Env, payment_id: u64) -> Result<(), Error> {
         Self::bump_instance_ttl(&env);
+        Self::ensure_not_paused(&env)?;
         let mut payment = Self::get_payment(env.clone(), payment_id)?;
+        Self::ensure_not_cancelled(&env, payment_id)?;
         if payment.executed {
             return Err(Error::PaymentAlreadyExecuted);
         }
@@ -353,13 +824,25 @@ impl StellocVault {
             return Err(Error::PaymentNotApproved);
         }
         let mut allocation = Self::get_allocation(env.clone(), payment.allocation_id)?;
-        Self::validate_payment(&env, &allocation, &payment.recipient, payment.amount)?;
+        let snapshot = Self::get_payment_approval(&env, payment_id)?;
+        if env.ledger().sequence() < snapshot.ready_at_ledger {
+            return Err(Error::PaymentTimelocked);
+        }
+        Self::validate_payment(&env, &allocation, &payment.recipient, payment.amount, false)?;
+        let mut accounting = Self::get_accounting(&env, payment.allocation_id)?;
+        accounting.reserved = accounting.reserved.checked_sub(payment.amount)
+            .ok_or(Error::BudgetInvariantViolation)?;
+        accounting.approved = accounting.approved.checked_sub(payment.amount)
+            .ok_or(Error::BudgetInvariantViolation)?;
+        accounting.spent = accounting.spent.checked_add(payment.amount)
+            .ok_or(Error::BudgetInvariantViolation)?;
 
         allocation.balance = allocation
             .balance
             .checked_sub(payment.amount)
             .ok_or(Error::InsufficientAllocationBalance)?;
         payment.executed = true;
+        Self::put_accounting(&env, &allocation, &accounting)?;
         Self::put_allocation(&env, &allocation);
         Self::put_payment(&env, &payment);
         let contract_address = env.current_contract_address();
@@ -390,7 +873,15 @@ impl StellocVault {
         }
 
         let amount = allocation.balance;
+        let mut accounting = Self::get_accounting(&env, allocation_id)?;
+        accounting.refunded = accounting.refunded.checked_add(amount)
+            .ok_or(Error::BudgetInvariantViolation)?;
+        // Every outstanding request is now time-expired and its reservation
+        // can be released without iterating over unbounded payment history.
+        accounting.reserved = 0;
+        accounting.approved = 0;
         allocation.balance = 0;
+        Self::put_accounting(&env, &allocation, &accounting)?;
         Self::put_allocation(&env, &allocation);
         let contract_address = env.current_contract_address();
         token::Client::new(&env, &allocation.token).transfer(
@@ -432,6 +923,205 @@ impl StellocVault {
         Ok(payment)
     }
 
+
+    fn require_guardian(env: &Env) -> Result<Address, Error> {
+        env.storage().instance().get(&DataKey::Guardian)
+            .ok_or(Error::GuardianNotConfigured)
+    }
+
+    fn require_dual_authorization(env: &Env) -> Result<(Address, Address), Error> {
+        let admin = Self::require_initialized(env)?;
+        let guardian = Self::require_guardian(env)?;
+        if admin == guardian {
+            return Err(Error::GuardianMustDiffer);
+        }
+        admin.require_auth();
+        guardian.require_auth();
+        Ok((admin, guardian))
+    }
+
+    fn ensure_not_paused(env: &Env) -> Result<(), Error> {
+        if env.storage().instance().get::<_, bool>(&DataKey::VaultPaused)
+            .unwrap_or(false) {
+            return Err(Error::VaultPaused);
+        }
+        Ok(())
+    }
+
+    fn schedule_after(env: &Env, delay: u32) -> Result<u32, Error> {
+        env.ledger().sequence().checked_add(delay)
+            .ok_or(Error::ScheduleOverflow)
+    }
+
+    fn require_ready(env: &Env, ledger: u32) -> Result<(), Error> {
+        if env.ledger().sequence() < ledger {
+            return Err(Error::ChangeTimelocked);
+        }
+        Ok(())
+    }
+
+    fn validate_recipients(
+        env: &Env, recipients: &Vec<Address>, owner: &Address, approver: &Address,
+    ) -> Result<(), Error> {
+        if recipients.is_empty() {
+            return Err(Error::NoAllowedRecipients);
+        }
+        if recipients.len() > MAX_ALLOWED_RECIPIENTS {
+            return Err(Error::TooManyAllowedRecipients);
+        }
+        for i in 0..recipients.len() {
+            let recipient = recipients.get(i).ok_or(Error::InvalidRecipient)?;
+            if recipient == *owner || recipient == *approver ||
+                recipient == env.current_contract_address() {
+                return Err(Error::InvalidRecipient);
+            }
+            for j in (i + 1)..recipients.len() {
+                if recipients.get(j) == Some(recipient.clone()) {
+                    return Err(Error::DuplicateRecipient);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_approval_policy(owner: &Address, policy: &ApprovalPolicy) -> Result<(), Error> {
+        if policy.approvers.is_empty() || policy.approvers.len() > MAX_APPROVERS ||
+            policy.threshold == 0 || policy.threshold > policy.approvers.len() ||
+            policy.high_value_from <= 0 {
+            return Err(Error::InvalidApprovalPolicy);
+        }
+        if policy.high_value_from != i128::MAX &&
+            policy.high_value_delay < MIN_HIGH_VALUE_DELAY {
+            return Err(Error::InvalidApprovalPolicy);
+        }
+        if policy.high_value_from == i128::MAX && policy.high_value_delay != 0 {
+            return Err(Error::InvalidApprovalPolicy);
+        }
+        for i in 0..policy.approvers.len() {
+            let signer = policy.approvers.get(i).ok_or(Error::InvalidApprovalPolicy)?;
+            if signer == *owner {
+                return Err(Error::RequesterCannotApprove);
+            }
+            for j in (i + 1)..policy.approvers.len() {
+                if policy.approvers.get(j) == Some(signer.clone()) {
+                    return Err(Error::DuplicateApproval);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn get_approval_policy(env: &Env, allocation: &Allocation) -> Result<ApprovalPolicy, Error> {
+        let key = DataKey::ApprovalPolicy(allocation.id);
+        let policy = env.storage().persistent().get(&key)
+            .ok_or(Error::InvalidApprovalPolicy)?;
+        Self::bump_persistent_ttl(env, &key);
+        Ok(policy)
+    }
+
+    fn get_payment_approval(env: &Env, id: u64) -> Result<PaymentApproval, Error> {
+        let key = DataKey::PaymentApproval(id);
+        let snapshot = env.storage().persistent().get(&key)
+            .ok_or(Error::ApprovalSnapshotNotFound)?;
+        Self::bump_persistent_ttl(env, &key);
+        Ok(snapshot)
+    }
+
+    fn put_payment_approval(env: &Env, id: u64, snapshot: &PaymentApproval) {
+        let key = DataKey::PaymentApproval(id);
+        env.storage().persistent().set(&key, snapshot);
+        Self::bump_persistent_ttl(env, &key);
+    }
+
+    fn ensure_not_cancelled(env: &Env, id: u64) -> Result<(), Error> {
+        let key = DataKey::CancelledPayment(id);
+        if env.storage().persistent().has(&key) {
+            Self::bump_persistent_ttl(env, &key);
+            return Err(Error::PaymentCancelled);
+        }
+        Ok(())
+    }
+
+    fn get_accounting(env: &Env, id: u64) -> Result<AllocationAccounting, Error> {
+        let key = DataKey::Accounting(id);
+        let record = env.storage().persistent().get(&key)
+            .ok_or(Error::BudgetInvariantViolation)?;
+        Self::bump_persistent_ttl(env, &key);
+        Ok(record)
+    }
+
+    fn check_accounting(a: &AllocationAccounting, balance: i128) -> Result<(), Error> {
+        if a.funded < 0 || a.spent < 0 || a.refunded < 0 ||
+            a.reserved < 0 || a.approved < 0 ||
+            a.approved > a.reserved || a.reserved > balance ||
+            a.funded.checked_sub(a.spent)
+                .and_then(|v| v.checked_sub(a.refunded)) != Some(balance) {
+            return Err(Error::BudgetInvariantViolation);
+        }
+        Ok(())
+    }
+
+    fn put_accounting(env: &Env, allocation: &Allocation, a: &AllocationAccounting)
+        -> Result<(), Error> {
+        Self::check_accounting(a, allocation.balance)?;
+        let key = DataKey::Accounting(allocation.id);
+        env.storage().persistent().set(&key, a);
+        Self::bump_persistent_ttl(env, &key);
+        Ok(())
+    }
+
+    fn ensure_no_reservations(env: &Env, allocation: &Allocation) -> Result<(), Error> {
+        let accounting = Self::get_accounting(env, allocation.id)?;
+        if accounting.reserved != 0 {
+            return Err(Error::ReservationsOutstanding);
+        }
+        Ok(())
+    }
+
+    fn approve_as(env: Env, payment_id: u64, approver: Address) -> Result<(), Error> {
+        Self::bump_instance_ttl(&env);
+        Self::ensure_not_paused(&env)?;
+        let mut payment = Self::get_payment(env.clone(), payment_id)?;
+        Self::ensure_not_cancelled(&env, payment_id)?;
+        if payment.executed || payment.approved {
+            return Err(Error::PaymentAlreadyApproved);
+        }
+        let allocation = Self::get_allocation(env.clone(), payment.allocation_id)?;
+        if env.ledger().sequence() > allocation.expires_at_ledger {
+            return Err(Error::AllocationExpired);
+        }
+        if approver == allocation.owner {
+            return Err(Error::RequesterCannotApprove);
+        }
+        let mut snapshot = Self::get_payment_approval(&env, payment_id)?;
+        if !snapshot.approvers.contains(&approver) {
+            return Err(Error::ApproverNotAllowed);
+        }
+        if snapshot.approved_by.contains(&approver) {
+            return Err(Error::DuplicateApproval);
+        }
+        approver.require_auth();
+        snapshot.approved_by.push_back(approver.clone());
+        if snapshot.approved_by.len() >= snapshot.threshold {
+            let mut accounting = Self::get_accounting(&env, payment.allocation_id)?;
+            accounting.approved = accounting.approved.checked_add(payment.amount)
+                .ok_or(Error::BudgetInvariantViolation)?;
+            Self::put_accounting(&env, &allocation, &accounting)?;
+            payment.approved = true;
+            Self::put_payment(&env, &payment);
+            PaymentApproved {
+                payment_id, allocation_id: payment.allocation_id,
+                approver: approver.clone(),
+            }.publish(&env);
+        }
+        PaymentApprovalRecorded {
+            payment_id, approver, count: snapshot.approved_by.len(),
+            threshold: snapshot.threshold,
+        }.publish(&env);
+        Self::put_payment_approval(&env, payment_id, &snapshot);
+        Ok(())
+    }
+
     fn require_initialized(env: &Env) -> Result<Address, Error> {
         env.storage()
             .instance()
@@ -444,6 +1134,7 @@ impl StellocVault {
         allocation: &Allocation,
         recipient: &Address,
         amount: i128,
+        new_reservation: bool,
     ) -> Result<(), Error> {
         if amount <= 0 {
             return Err(Error::InvalidAmount);
@@ -454,7 +1145,18 @@ impl StellocVault {
         if amount > allocation.per_payment_limit {
             return Err(Error::PaymentLimitExceeded);
         }
-        if amount > allocation.balance {
+        let accounting = Self::get_accounting(env, allocation.id)?;
+        Self::check_accounting(&accounting, allocation.balance)?;
+        let spendable = if new_reservation {
+            allocation.balance.checked_sub(accounting.reserved)
+                .ok_or(Error::BudgetInvariantViolation)?
+        } else {
+            if accounting.reserved < amount {
+                return Err(Error::BudgetInvariantViolation);
+            }
+            allocation.balance
+        };
+        if amount > spendable {
             return Err(Error::InsufficientAllocationBalance);
         }
         if !allocation.allowed_recipients.contains(recipient) {
@@ -522,6 +1224,7 @@ mod test {
         env: Env,
         contract_id: Address,
         owner: Address,
+        guardian: Address,
         approver: Address,
         refund_address: Address,
         token: Address,
@@ -534,11 +1237,19 @@ mod test {
         let contract_id = env.register(StellocVault, ());
         let client = StellocVaultClient::new(&env, &contract_id);
         let owner = env.register(TestAccount, ());
+        let guardian = env.register(TestAccount, ());
         client.initialize(&owner);
+        client.configure_guardian(&guardian);
         let token = env
             .register_stellar_asset_contract_v2(Address::generate(&env))
             .address();
+        let initial_ledger = env.ledger().sequence();
+        let ready = client.schedule_token_change(&token, &true);
+        env.ledger().set_sequence_number(ready);
         client.set_token_allowed(&token, &true);
+        // The test ledger rewinds only to retain legacy boundary tests with
+        // fixed expiry ledgers (10 and 100). This is impossible on network.
+        env.ledger().set_sequence_number(initial_ledger);
 
         TestContext {
             approver: env.register(TestAccount, ()),
@@ -548,6 +1259,7 @@ mod test {
             env,
             contract_id,
             owner,
+            guardian,
         }
     }
 
@@ -663,7 +1375,11 @@ mod test {
             Err(Ok(Error::TokenNotAllowed))
         );
 
+        let old_ledger = context.env.ledger().sequence();
+        let ready = client.schedule_token_change(&unapproved_token, &true);
+        context.env.ledger().set_sequence_number(ready);
         client.set_token_allowed(&unapproved_token, &true);
+        context.env.ledger().set_sequence_number(old_ledger);
         assert_eq!(context.env.auths()[0].0, context.owner);
         assert!(client.is_token_allowed(&unapproved_token));
         client.create_allocation(&AllocationPolicy {
@@ -1204,5 +1920,322 @@ mod test {
             assert!(instance_ttl >= TTL_RENEWAL_TARGET);
             assert!(allocation_ttl >= TTL_RENEWAL_TARGET);
         });
+    }
+
+    #[test]
+    fn reservation_accounting_prevents_overcommit_and_reconciles_transfers() {
+        let c = setup();
+        let vault = StellocVaultClient::new(&c.env, &c.contract_id);
+        let token_client = token::Client::new(&c.env, &c.token);
+        create_allocation(&c, 100);
+        deposit_into_allocation(&c, 1, 100);
+        let p1 = vault.request_payment(
+            &1, &c.recipient, &70, &BytesN::from_array(&c.env, &[21; 32]));
+        assert_eq!(vault.get_allocation_accounting(&1),
+            AllocationAccounting { funded: 100, reserved: 70, approved: 0, spent: 0, refunded: 0 });
+        assert_eq!(vault.try_request_payment(
+            &1, &c.recipient, &40, &BytesN::from_array(&c.env, &[22; 32])),
+            Err(Ok(Error::InsufficientAllocationBalance)));
+        let p2 = vault.request_payment(
+            &1, &c.recipient, &30, &BytesN::from_array(&c.env, &[23; 32]));
+        assert_eq!(vault.get_allocation_accounting(&1).reserved, 100);
+        vault.approve_payment(&p1);
+        assert_eq!(vault.get_allocation_accounting(&1).approved, 70);
+        vault.execute_payment(&p1);
+        assert_eq!(vault.get_allocation_accounting(&1),
+            AllocationAccounting { funded: 100, reserved: 30, approved: 0, spent: 70, refunded: 0 });
+        assert_eq!(vault.get_allocation(&1).balance, 30);
+        vault.approve_payment(&p2);
+        vault.execute_payment(&p2);
+        assert_eq!(vault.get_allocation_accounting(&1),
+            AllocationAccounting { funded: 100, reserved: 0, approved: 0, spent: 100, refunded: 0 });
+        assert_eq!(token_client.balance(&c.contract_id), 0);
+        assert_eq!(token_client.balance(&c.recipient), 100);
+    }
+
+    #[test]
+    fn cancelled_requests_release_reservations_and_cannot_settle() {
+        let c = setup();
+        let vault = StellocVaultClient::new(&c.env, &c.contract_id);
+        create_allocation(&c, 100);
+        deposit_into_allocation(&c, 1, 100);
+        let p1 = vault.request_payment(
+            &1, &c.recipient, &80, &BytesN::from_array(&c.env, &[24; 32]));
+        vault.approve_payment(&p1);
+        vault.cancel_payment(&p1);
+        assert_eq!(vault.get_allocation_accounting(&1).reserved, 0);
+        assert_eq!(vault.try_execute_payment(&p1), Err(Ok(Error::PaymentCancelled)));
+        assert_eq!(vault.try_cancel_payment(&p1), Err(Ok(Error::PaymentAlreadyCancelled)));
+        let p2 = vault.request_payment(
+            &1, &c.recipient, &90, &BytesN::from_array(&c.env, &[25; 32]));
+        vault.approve_payment(&p2);
+        vault.execute_payment(&p2);
+        assert_eq!(vault.get_allocation_accounting(&1),
+            AllocationAccounting { funded: 100, reserved: 0, approved: 0, spent: 90, refunded: 0 });
+    }
+
+    #[test]
+    fn refund_reconciles_spent_reserved_and_unspent_funds_after_expiry() {
+        let c = setup();
+        let vault = StellocVaultClient::new(&c.env, &c.contract_id);
+        let token_client = token::Client::new(&c.env, &c.token);
+        create_allocation_with_expiry(&c, 1, 100, 20);
+        deposit_into_allocation(&c, 1, 100);
+        let p1 = vault.request_payment(
+            &1, &c.recipient, &30, &BytesN::from_array(&c.env, &[26; 32]));
+        let p2 = vault.request_payment(
+            &1, &c.recipient, &20, &BytesN::from_array(&c.env, &[27; 32]));
+        vault.approve_payment(&p1);
+        vault.execute_payment(&p1);
+        assert_eq!(vault.get_allocation_accounting(&1).reserved, 20);
+        c.env.ledger().set_sequence_number(21);
+        assert_eq!(vault.reclaim_expired(&1), 70);
+        assert_eq!(vault.get_allocation_accounting(&1),
+            AllocationAccounting { funded: 100, reserved: 0, approved: 0, spent: 30, refunded: 70 });
+        assert_eq!(token_client.balance(&c.refund_address), 70);
+        assert_eq!(token_client.balance(&c.recipient), 30);
+        assert_eq!(token_client.balance(&c.contract_id), 0);
+        assert_eq!(vault.try_execute_payment(&p2), Err(Ok(Error::PaymentNotApproved)));
+    }
+
+    #[test]
+    fn recipient_rules_reject_duplicates_self_payments_and_vault_destination() {
+        let c = setup();
+        let vault = StellocVaultClient::new(&c.env, &c.contract_id);
+        let recipients = Vec::from_array(&c.env,
+            [c.recipient.clone(), c.recipient.clone()]);
+        assert_eq!(vault.try_create_allocation(&AllocationPolicy {
+            id: 1, owner: c.owner.clone(), approver: c.approver.clone(),
+            refund_address: c.refund_address.clone(), token: c.token.clone(),
+            per_payment_limit: 100, expires_at_ledger: 100,
+            allowed_recipients: recipients,
+        }), Err(Ok(Error::DuplicateRecipient)));
+        for rejected in [c.owner.clone(), c.approver.clone(), c.contract_id.clone()] {
+            assert_eq!(vault.try_create_allocation(&AllocationPolicy {
+                id: 1, owner: c.owner.clone(), approver: c.approver.clone(),
+                refund_address: c.refund_address.clone(), token: c.token.clone(),
+                per_payment_limit: 100, expires_at_ledger: 100,
+                allowed_recipients: Vec::from_array(&c.env, [rejected]),
+            }), Err(Ok(Error::InvalidRecipient)));
+        }
+    }
+
+    #[test]
+    fn recipient_update_requires_two_roles_delay_and_no_reservations() {
+        let c = setup();
+        let vault = StellocVaultClient::new(&c.env, &c.contract_id);
+        let newcomer = Address::generate(&c.env);
+        create_allocation(&c, 100);
+        deposit_into_allocation(&c, 1, 100);
+        let old_payment = vault.request_payment(
+            &1, &c.recipient, &10, &BytesN::from_array(&c.env, &[28; 32]));
+        assert_eq!(vault.try_schedule_recipient_change(
+            &1, &Vec::from_array(&c.env, [newcomer.clone()])),
+            Err(Ok(Error::ReservationsOutstanding)));
+        vault.cancel_payment(&old_payment);
+        let ready = vault.schedule_recipient_change(
+            &1, &Vec::from_array(&c.env, [newcomer.clone()]));
+        assert_eq!(vault.try_apply_recipient_change(&1), Err(Ok(Error::ChangeTimelocked)));
+        c.env.ledger().set_sequence_number(ready - 1);
+        assert_eq!(vault.try_apply_recipient_change(&1), Err(Ok(Error::ChangeTimelocked)));
+        c.env.ledger().set_sequence_number(ready);
+        vault.apply_recipient_change(&1);
+        assert_eq!(vault.get_allocation(&1).allowed_recipients,
+            Vec::from_array(&c.env, [newcomer.clone()]));
+        assert_eq!(vault.try_request_payment(
+            &1, &c.recipient, &5, &BytesN::from_array(&c.env, &[29; 32])),
+            Err(Ok(Error::RecipientNotAllowed)));
+        let replacement = vault.request_payment(
+            &1, &newcomer, &5, &BytesN::from_array(&c.env, &[30; 32]));
+        vault.approve_payment(&replacement);
+        vault.execute_payment(&replacement);
+    }
+
+    #[test]
+    fn quorum_count_is_distinct_and_changes_only_for_future_requests() {
+        let c = setup();
+        let vault = StellocVaultClient::new(&c.env, &c.contract_id);
+        create_allocation(&c, 100);
+        deposit_into_allocation(&c, 1, 100);
+        let legacy = vault.request_payment(
+            &1, &c.recipient, &10, &BytesN::from_array(&c.env, &[31; 32]));
+        let another = Address::generate(&c.env);
+        let next = ApprovalPolicy {
+            approvers: Vec::from_array(&c.env, [c.approver.clone(), another.clone()]),
+            threshold: 2, high_value_from: i128::MAX,
+            high_value_delay: 0, version: 999,
+        };
+        let ready = vault.schedule_approval_policy(&1, &next);
+        assert_eq!(vault.try_apply_approval_policy(&1), Err(Ok(Error::ChangeTimelocked)));
+        c.env.ledger().set_sequence_number(ready);
+        vault.apply_approval_policy(&1);
+        assert_eq!(vault.get_approval_policy_for(&1).version, 2);
+        assert_eq!(vault.get_payment_approvals(&legacy).threshold, 1);
+        let pending = vault.request_payment(
+            &1, &c.recipient, &20, &BytesN::from_array(&c.env, &[32; 32]));
+        assert_eq!(vault.get_payment_approvals(&pending).threshold, 2);
+        assert_eq!(vault.try_approve_payment_by(&pending, &c.owner),
+            Err(Ok(Error::RequesterCannotApprove)));
+        assert_eq!(vault.try_approve_payment_by(&pending, &Address::generate(&c.env)),
+            Err(Ok(Error::ApproverNotAllowed)));
+        vault.approve_payment_by(&pending, &c.approver);
+        assert_eq!(vault.get_payment_approvals(&pending).approved_by.len(), 1);
+        assert!(!vault.get_payment(&pending).approved);
+        assert_eq!(vault.try_approve_payment_by(&pending, &c.approver),
+            Err(Ok(Error::DuplicateApproval)));
+        assert_eq!(vault.try_execute_payment(&pending), Err(Ok(Error::PaymentNotApproved)));
+        vault.approve_payment_by(&pending, &another);
+        assert!(vault.get_payment(&pending).approved);
+        assert_eq!(vault.get_allocation_accounting(&1).approved, 20);
+        vault.approve_payment(&legacy);
+        vault.execute_payment(&legacy);
+        vault.execute_payment(&pending);
+        assert_eq!(vault.get_allocation_accounting(&1).spent, 30);
+    }
+
+    #[test]
+    fn high_value_release_is_timelocked_at_exact_ledger_boundary() {
+        let c = setup();
+        let vault = StellocVaultClient::new(&c.env, &c.contract_id);
+        create_allocation(&c, 100);
+        deposit_into_allocation(&c, 1, 100);
+        let next = ApprovalPolicy {
+            approvers: Vec::from_array(&c.env, [c.approver.clone()]),
+            threshold: 1, high_value_from: 50, high_value_delay: 5, version: 0,
+        };
+        let ready = vault.schedule_approval_policy(&1, &next);
+        c.env.ledger().set_sequence_number(ready);
+        vault.apply_approval_policy(&1);
+        let p = vault.request_payment(
+            &1, &c.recipient, &50, &BytesN::from_array(&c.env, &[33; 32]));
+        vault.approve_payment(&p);
+        let payment_ready = vault.get_payment_approvals(&p).ready_at_ledger;
+        assert_eq!(payment_ready, ready + 5);
+        assert_eq!(vault.try_execute_payment(&p), Err(Ok(Error::PaymentTimelocked)));
+        c.env.ledger().set_sequence_number(payment_ready - 1);
+        assert_eq!(vault.try_execute_payment(&p), Err(Ok(Error::PaymentTimelocked)));
+        c.env.ledger().set_sequence_number(payment_ready);
+        vault.execute_payment(&p);
+        assert_eq!(vault.get_allocation(&1).balance, 50);
+    }
+
+    #[test]
+    fn token_timelock_cancellation_and_two_party_emergency_pause() {
+        let c = setup();
+        let vault = StellocVaultClient::new(&c.env, &c.contract_id);
+        let new_token = Address::generate(&c.env);
+        let ready = vault.schedule_token_change(&new_token, &true);
+        assert_eq!(c.env.auths().len(), 2);
+        assert_eq!(vault.try_set_token_allowed(&new_token, &true),
+            Err(Ok(Error::ChangeTimelocked)));
+        vault.cancel_token_change(&new_token);
+        assert_eq!(vault.try_set_token_allowed(&new_token, &true),
+            Err(Ok(Error::ChangeNotScheduled)));
+        let second_ready = vault.schedule_token_change(&new_token, &true);
+        c.env.ledger().set_sequence_number(second_ready);
+        vault.set_token_allowed(&new_token, &true);
+        assert!(vault.is_token_allowed(&new_token));
+        vault.emergency_pause();
+        assert_eq!(c.env.auths().len(), 2);
+        assert!(vault.vault_paused());
+        assert_eq!(vault.try_schedule_token_change(&new_token, &false),
+            Err(Ok(Error::VaultPaused)));
+        assert_eq!(vault.try_emergency_pause(), Err(Ok(Error::VaultAlreadyPaused)));
+        vault.emergency_unpause();
+        assert!(!vault.vault_paused());
+        assert_eq!(vault.try_emergency_unpause(), Err(Ok(Error::VaultNotPaused)));
+        // The test setup's guardian remains the independent second actor.
+        assert_ne!(c.guardian, c.owner);
+    }
+
+    #[test]
+    fn paused_vault_blocks_new_activity_but_expired_refunds_remain_callable() {
+        let c = setup();
+        let vault = StellocVaultClient::new(&c.env, &c.contract_id);
+        let token_client = token::Client::new(&c.env, &c.token);
+        create_allocation_with_expiry(&c, 1, 100, 10);
+        deposit_into_allocation(&c, 1, 80);
+        let pending = vault.request_payment(
+            &1, &c.recipient, &20, &BytesN::from_array(&c.env, &[34; 32]));
+        vault.approve_payment(&pending);
+        vault.emergency_pause();
+        assert_eq!(vault.try_deposit(&1, &c.owner, &10), Err(Ok(Error::VaultPaused)));
+        assert_eq!(vault.try_request_payment(
+            &1, &c.recipient, &1, &BytesN::from_array(&c.env, &[35; 32])),
+            Err(Ok(Error::VaultPaused)));
+        assert_eq!(vault.try_execute_payment(&pending), Err(Ok(Error::VaultPaused)));
+        assert_eq!(vault.get_allocation(&1).balance, 80);
+        c.env.ledger().set_sequence_number(11);
+        assert_eq!(vault.reclaim_expired(&1), 80);
+        assert_eq!(vault.get_allocation_accounting(&1),
+            AllocationAccounting { funded: 80, reserved: 0, approved: 0, spent: 0, refunded: 80 });
+        assert_eq!(token_client.balance(&c.refund_address), 80);
+    }
+
+
+    #[test]
+    fn policy_cancellation_and_invalid_thresholds_are_fail_closed() {
+        let c = setup();
+        let vault = StellocVaultClient::new(&c.env, &c.contract_id);
+        create_allocation(&c, 100);
+        let newcomer = Address::generate(&c.env);
+        let new_recipients = Vec::from_array(&c.env, [newcomer]);
+        vault.schedule_recipient_change(&1, &new_recipients);
+        vault.cancel_recipient_change(&1);
+        assert_eq!(vault.try_apply_recipient_change(&1),
+            Err(Ok(Error::ChangeNotScheduled)));
+        assert_eq!(vault.get_allocation(&1).allowed_recipients,
+            Vec::from_array(&c.env, [c.recipient.clone()]));
+
+        let duplicate = ApprovalPolicy {
+            approvers: Vec::from_array(
+                &c.env, [c.approver.clone(), c.approver.clone()]),
+            threshold: 2, high_value_from: i128::MAX,
+            high_value_delay: 0, version: 1,
+        };
+        assert_eq!(vault.try_schedule_approval_policy(&1, &duplicate),
+            Err(Ok(Error::DuplicateApproval)));
+        let owner_approver = ApprovalPolicy {
+            approvers: Vec::from_array(&c.env, [c.owner.clone()]),
+            threshold: 1, high_value_from: i128::MAX,
+            high_value_delay: 0, version: 1,
+        };
+        assert_eq!(vault.try_schedule_approval_policy(&1, &owner_approver),
+            Err(Ok(Error::RequesterCannotApprove)));
+        let bad_delay = ApprovalPolicy {
+            approvers: Vec::from_array(&c.env, [c.approver.clone()]),
+            threshold: 1, high_value_from: 10,
+            high_value_delay: MIN_HIGH_VALUE_DELAY - 1, version: 1,
+        };
+        assert_eq!(vault.try_schedule_approval_policy(&1, &bad_delay),
+            Err(Ok(Error::InvalidApprovalPolicy)));
+        let valid = ApprovalPolicy {
+            approvers: Vec::from_array(&c.env, [c.approver.clone()]),
+            threshold: 1, high_value_from: 10,
+            high_value_delay: MIN_HIGH_VALUE_DELAY, version: 1,
+        };
+        vault.schedule_approval_policy(&1, &valid);
+        vault.cancel_approval_policy(&1);
+        assert_eq!(vault.try_apply_approval_policy(&1),
+            Err(Ok(Error::ChangeNotScheduled)));
+        assert_eq!(vault.get_approval_policy_for(&1).version, 1);
+    }
+
+    #[test]
+    fn guardian_bootstrap_rejects_same_key_and_reconfiguration() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(StellocVault, ());
+        let vault = StellocVaultClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        let guardian = Address::generate(&env);
+        vault.initialize(&admin);
+        assert_eq!(vault.try_configure_guardian(&admin),
+            Err(Ok(Error::GuardianMustDiffer)));
+        assert_eq!(vault.try_schedule_token_change(&guardian, &true),
+            Err(Ok(Error::GuardianNotConfigured)));
+        vault.configure_guardian(&guardian);
+        assert_eq!(vault.try_configure_guardian(&Address::generate(&env)),
+            Err(Ok(Error::GuardianAlreadyConfigured)));
     }
 }
