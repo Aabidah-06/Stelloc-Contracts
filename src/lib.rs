@@ -3766,6 +3766,11 @@ mod test {
             Err(Ok(Error::IncompatibleToken))
         );
         assert!(!vault.is_token_allowed(&rogue));
+        // A failed compatibility check cannot consume the approved schedule.
+        assert_eq!(
+            vault.try_set_token_allowed(&rogue, &true, &quorum(&context)),
+            Err(Ok(Error::IncompatibleToken))
+        );
 
         let future = context.env.register(AdversarialToken, ());
         AdversarialTokenClient::new(&context.env, &future).initialize(&19);
