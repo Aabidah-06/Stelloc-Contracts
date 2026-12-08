@@ -36,3 +36,24 @@ The existing `docs/security/independent-review-report-template.md` refers to a p
 ## Integration work before Mainnet
 
 The contract ABI gains `configure_governance`, signer-set/threshold inputs, `set_token_allowed(..., approvals)`, `rotate_governance`, `rotate_allocation_roles`, pause/resume, status-sync and close methods. Frontend and backend transaction builders/indexers require a coordinated upgrade to understand the new arguments and event schema. Existing deployed vaults do not inherit these controls; deploying new Wasm requires a separate reviewed migration/contract-ID cutover plan.
+
+## Machine-enforced Mainnet attestation check
+
+The Mainnet release verifier runs `scripts/verify-audit-attestation.ps1` after checking source and Wasm. It fails closed unless **both** `release/independent-audit-attestation.json` and its detached OpenPGP signature `release/independent-audit-attestation.json.asc` exist. The validator requires an explicit independent reviewer identity and declaration, matching manifest source commit and Wasm SHA-256, zero unresolved critical/high findings, an HTTPS report URL, and a valid OpenPGP signature from the declared fingerprint.
+
+The attestation JSON shape is:
+
+```json
+{
+  "source_commit": "<FULL_REVIEWED_SOURCE_SHA>",
+  "wasm_sha256": "<LOWERCASE_FINAL_WASM_SHA256>",
+  "reviewer": "<INDEPENDENT_REVIEWER_NAME_OR_FIRM>",
+  "reviewer_public_key_fingerprint": "<FINGERPRINT_VERIFIED_OUT_OF_BAND>",
+  "independence_declared": true,
+  "unresolved_critical": 0,
+  "unresolved_high": 0,
+  "report_url": "https://example.org/final-signed-audit-report"
+}
+```
+
+**This is an illustrative schema, not a completed attestation.** The reviewer signs the exact JSON bytes with an external private key and the release operator verifies the fingerprint directly with the reviewer. A syntactically valid, self-signed or colluding review does **not** satisfy independence; the human Mainnet gate is still required. Keep all private keys and non-public findings outside GitHub. No attestation files are supplied in this PR, so the Mainnet gate is currently **NO-GO**.

@@ -22,6 +22,8 @@ automatic **NO-GO**.
 
 **New-candidate blocker:** The allocation governance/lifecycle implementation is not covered by the historical manifest or historical review scope. [Issue #11's independent reviewer gate](security/independent-audit-gate.md) remains a separate mandatory **NO-GO** until a fresh signed, digest-bound attestation exists and clients are upgraded for its changed ABI.
 
+The Mainnet verification script now additionally requires an OpenPGP-signed external audit attestation with an exact reviewed source/Wasm digest match and zero unresolved critical/high findings. The release manager independently verifies the reviewer's key fingerprint and conflict declaration. See [independent audit gate](security/independent-audit-gate.md).
+
 ## Gate 1: freeze and reproduce the release
 
 - [ ] An independent Soroban reviewer has signed the report for the exact

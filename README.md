@@ -153,7 +153,7 @@ This contributor candidate introduces 2+-signer threshold approvals, governance 
 
 **Breaking ABI:** `set_token_allowed` now accepts `approvals: Vec<Address>`; setup also requires `configure_governance` before token admission. Existing Testnet deployments keep their old ABI and **are not automatically upgraded**. The current pinned `release/manifest.json` belongs to an older frozen candidate; it is **not** a signed artifact for this change.
 
-For the security model and incident procedures, see [threat model](docs/security/allocation-vault-threat-model.md), [key recovery and lifecycle](docs/security/allocation-lifecycle-and-key-recovery.md), and [external audit gate](docs/security/independent-audit-gate.md). A passing mutable-candidate CI build does not authorize Mainnet or replace an independent audit.
+For the security model and incident procedures, see [threat model](docs/security/allocation-vault-threat-model.md), [key recovery and lifecycle](docs/security/allocation-lifecycle-and-key-recovery.md), and [external audit gate](docs/security/independent-audit-gate.md). A passing mutable-candidate CI build does not authorize Mainnet or replace an independent audit. The Mainnet release verification script requires an OpenPGP-signed review attestation matching the frozen source and Wasm, plus independent human reviewer verification.
 
 ## Security review
 
