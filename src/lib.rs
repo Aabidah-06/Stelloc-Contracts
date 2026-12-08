@@ -8,6 +8,7 @@ const DAY_IN_LEDGERS: u32 = 17_280;
 const TTL_RENEWAL_THRESHOLD: u32 = DAY_IN_LEDGERS * 30;
 const TTL_RENEWAL_TARGET: u32 = DAY_IN_LEDGERS * 365;
 const MAX_ALLOWED_RECIPIENTS: u32 = 50;
+const MAX_GOVERNANCE_SIGNERS: u32 = 10;
 const MAX_APPROVERS: u32 = 10;
 const MIN_GOVERNANCE_DELAY: u32 = 10;
 const MIN_HIGH_VALUE_DELAY: u32 = 5;
@@ -59,6 +60,17 @@ pub enum Error {
     ApprovalSnapshotNotFound = 41,
     PaymentTimelocked = 42,
     PolicyAlreadyScheduled = 43,
+    GovernanceNotConfigured = 44,
+    GovernanceAlreadyConfigured = 45,
+    InvalidGovernance = 46,
+    InsufficientGovernanceApprovals = 47,
+    UnauthorizedGovernanceSigner = 48,
+    InvalidStateTransition = 49,
+    AllocationPaused = 50,
+    AllocationClosed = 51,
+    PaymentRevoked = 52,
+    RoleRotationInvalid = 53,
+    EpochOverflow = 54,
 }
 
 #[contracttype]
@@ -69,7 +81,10 @@ pub enum DataKey {
     Payment(u64),
     NextPaymentId,
     AllowedToken(Address),
-    Guardian,
+    Governance,
+    AllocationState(u64),
+    RoleEpoch(u64),
+    PaymentEpoch(u64),
     VaultPaused,
     ScheduledTokenChange(Address),
     Accounting(u64),
@@ -79,6 +94,54 @@ pub enum DataKey {
     ScheduledApprovalPolicy(u64),
     PaymentApproval(u64),
     CancelledPayment(u64),
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Governance {
+    pub signers: Vec<Address>,
+    pub threshold: u32,
+    pub version: u64,
+}
+
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AllocationState {
+    Created,
+    Configured,
+    Funded,
+    Active,
+    Paused,
+    Expired,
+    Closed,
+    Refunded,
+}
+
+#[contractevent]
+pub struct GovernanceChanged {
+    #[topic]
+    pub version: u64,
+    pub signers: Vec<Address>,
+    pub threshold: u32,
+}
+
+#[contractevent]
+pub struct AllocationStateChanged {
+    #[topic]
+    pub allocation_id: u64,
+    pub previous: AllocationState,
+    pub current: AllocationState,
+}
+
+#[contractevent]
+pub struct AllocationRolesRotated {
+    #[topic]
+    pub allocation_id: u64,
+    pub previous_owner: Address,
+    pub previous_approver: Address,
+    pub new_owner: Address,
+    pub new_approver: Address,
+    pub epoch: u64,
 }
 
 #[contracttype]
@@ -173,12 +236,6 @@ pub struct ScheduledApprovalChange {
 }
 
 #[contractevent]
-pub struct GuardianConfigured {
-    pub admin: Address,
-    pub guardian: Address,
-}
-
-#[contractevent]
 pub struct TokenChangeScheduled {
     #[topic]
     pub token: Address,
@@ -251,8 +308,8 @@ pub struct PaymentCancelledEvent {
 #[contractevent]
 pub struct VaultPauseChanged {
     pub paused: bool,
-    pub admin: Address,
-    pub guardian: Address,
+    pub approvals: Vec<Address>,
+    pub governance_version: u64,
 }
 
 #[contractevent]
@@ -341,58 +398,199 @@ impl StellocVault {
     }
 
 
-    /// A second independently controlled key must accept the guardian role.
-    pub fn configure_guardian(env: Env, guardian: Address) -> Result<(), Error> {
+    /// Bootstrap cannot change token policy; a second independent signer must
+    /// participate before privileged operations become possible.
+    pub fn configure_governance(env: Env, signers: Vec<Address>, threshold: u32) -> Result<(), Error> {
         Self::bump_instance_ttl(&env);
-        let admin = Self::require_initialized(&env)?;
-        if env.storage().instance().has(&DataKey::Guardian) {
-            return Err(Error::GuardianAlreadyConfigured);
+        let bootstrap = Self::require_initialized(&env)?;
+        if env.storage().instance().has(&DataKey::Governance) {
+            return Err(Error::GovernanceAlreadyConfigured);
         }
-        if guardian == admin {
-            return Err(Error::GuardianMustDiffer);
+        Self::validate_governance(&signers, threshold)?;
+        if !signers.contains(&bootstrap) {
+            return Err(Error::InvalidGovernance);
         }
-        admin.require_auth();
-        guardian.require_auth();
-        env.storage().instance().set(&DataKey::Guardian, &guardian);
-        GuardianConfigured { admin, guardian }.publish(&env);
+        // Bootstrap is in the signer set, so the loop below authenticates it.
+        for signer in signers.iter() {
+            signer.require_auth();
+        }
+        env.storage().instance().set(&DataKey::Governance,
+            &Governance { signers: signers.clone(), threshold, version: 1 });
+        GovernanceChanged { version: 1, signers, threshold }.publish(&env);
         Ok(())
     }
 
+    pub fn get_governance(env: Env) -> Result<Governance, Error> {
+        Self::bump_instance_ttl(&env);
+        Self::load_governance(&env)
+    }
+
+    pub fn rotate_governance(
+        env: Env, signers: Vec<Address>, threshold: u32, approvals: Vec<Address>,
+    ) -> Result<(), Error> {
+        Self::bump_instance_ttl(&env);
+        let previous = Self::authorize_quorum(&env, &approvals)?;
+        Self::validate_governance(&signers, threshold)?;
+        let version = previous.version.checked_add(1).ok_or(Error::EpochOverflow)?;
+        for signer in signers.iter() {
+            if !approvals.contains(&signer) {
+                signer.require_auth();
+            }
+        }
+        env.storage().instance().set(&DataKey::Governance,
+            &Governance { signers: signers.clone(), threshold, version });
+        GovernanceChanged { version, signers, threshold }.publish(&env);
+        Ok(())
+    }
+
+    /// Both replacement actors consent. The previous actors cannot veto a
+    /// quorum-authorized emergency rotation of compromised credentials.
+    pub fn rotate_allocation_roles(
+        env: Env, allocation_id: u64, new_owner: Address,
+        new_approver: Address, approvals: Vec<Address>,
+    ) -> Result<(), Error> {
+        Self::bump_instance_ttl(&env);
+        Self::authorize_quorum(&env, &approvals)?;
+        let mut allocation = Self::get_allocation(env.clone(), allocation_id)?;
+        if new_owner == new_approver
+            || new_owner == env.current_contract_address()
+            || new_approver == env.current_contract_address()
+            || allocation.allowed_recipients.contains(&new_owner)
+            || allocation.allowed_recipients.contains(&new_approver)
+            || (allocation.owner == new_owner && allocation.approver == new_approver) {
+            return Err(Error::RoleRotationInvalid);
+        }
+        let state = Self::allocation_state(&env, &allocation)?;
+        if state == AllocationState::Closed || state == AllocationState::Refunded {
+            return Err(Error::AllocationClosed);
+        }
+        new_owner.require_auth();
+        new_approver.require_auth();
+        let epoch = Self::role_epoch(&env, allocation_id)
+            .checked_add(1).ok_or(Error::EpochOverflow)?;
+        let previous_owner = allocation.owner.clone();
+        let previous_approver = allocation.approver.clone();
+        // Old pending payments retain their original epochs and are revoked.
+        // Release their aggregates once without iterating unbounded history.
+        let mut accounting = Self::get_accounting(&env, allocation_id)?;
+        accounting.reserved = 0;
+        accounting.approved = 0;
+        Self::put_accounting(&env, &allocation, &accounting)?;
+        // A role rotation also replaces the default approval policy prospectively.
+        let policy_key = DataKey::ApprovalPolicy(allocation_id);
+        let previous_policy = Self::get_approval_policy(&env, &allocation)?;
+        let next_version = previous_policy.version.checked_add(1).ok_or(Error::EpochOverflow)?;
+        env.storage().persistent().set(&policy_key, &ApprovalPolicy {
+            approvers: Vec::from_array(&env, [new_approver.clone()]),
+            threshold: 1,
+            high_value_from: i128::MAX,
+            high_value_delay: 0,
+            version: next_version,
+        });
+        Self::bump_persistent_ttl(&env, &policy_key);
+        // Pending changes authorized before role replacement cannot be applied.
+        env.storage().persistent().remove(&DataKey::ScheduledApprovalPolicy(allocation_id));
+        env.storage().persistent().remove(&DataKey::ScheduledRecipients(allocation_id));
+        allocation.owner = new_owner.clone();
+        allocation.approver = new_approver.clone();
+        let key = DataKey::RoleEpoch(allocation_id);
+        env.storage().persistent().set(&key, &epoch);
+        Self::bump_persistent_ttl(&env, &key);
+        Self::put_allocation(&env, &allocation);
+        AllocationRolesRotated {
+            allocation_id, previous_owner, previous_approver,
+            new_owner, new_approver, epoch,
+        }.publish(&env);
+        Ok(())
+    }
+
+    pub fn pause_allocation(env: Env, allocation_id: u64, approvals: Vec<Address>) -> Result<(), Error> {
+        Self::bump_instance_ttl(&env);
+        Self::authorize_quorum(&env, &approvals)?;
+        let allocation = Self::get_allocation(env.clone(), allocation_id)?;
+        let current = Self::allocation_state(&env, &allocation)?;
+        Self::transition_state(&env, allocation_id, current, AllocationState::Paused)
+    }
+
+    pub fn resume_allocation(env: Env, allocation_id: u64, approvals: Vec<Address>) -> Result<(), Error> {
+        Self::bump_instance_ttl(&env);
+        Self::authorize_quorum(&env, &approvals)?;
+        let allocation = Self::get_allocation(env.clone(), allocation_id)?;
+        let current = Self::allocation_state(&env, &allocation)?;
+        let next = if allocation.balance > 0 { AllocationState::Active }
+            else { AllocationState::Configured };
+        Self::transition_state(&env, allocation_id, current, next)
+    }
+
+    pub fn get_allocation_state(env: Env, allocation_id: u64) -> Result<AllocationState, Error> {
+        Self::bump_instance_ttl(&env);
+        let allocation = Self::get_allocation(env.clone(), allocation_id)?;
+        Self::allocation_state(&env, &allocation)
+    }
+
+    /// Anyone can materialize a time-triggered transition into contract events.
+    pub fn sync_allocation_state(env: Env, allocation_id: u64) -> Result<AllocationState, Error> {
+        Self::bump_instance_ttl(&env);
+        let allocation = Self::get_allocation(env.clone(), allocation_id)?;
+        let stored = Self::stored_state(&env, allocation_id)?;
+        let current = Self::allocation_state(&env, &allocation)?;
+        if stored != current {
+            Self::transition_state(&env, allocation_id, stored, current)?;
+        }
+        Ok(current)
+    }
+
+    pub fn close_allocation(env: Env, allocation_id: u64) -> Result<(), Error> {
+        Self::bump_instance_ttl(&env);
+        let allocation = Self::get_allocation(env.clone(), allocation_id)?;
+        if allocation.balance != 0 {
+            return Err(Error::InsufficientAllocationBalance);
+        }
+        allocation.owner.require_auth();
+        let stored = Self::stored_state(&env, allocation_id)?;
+        let current = Self::allocation_state(&env, &allocation)?;
+        if stored != current {
+            Self::transition_state(&env, allocation_id, stored, current)?;
+        }
+        Self::transition_state(&env, allocation_id, current, AllocationState::Closed)
+    }
+
+    /// A globally paused vault blocks new obligations but never traps fixed-destination
+    /// expired refunds. Any active governance quorum can pause or unpause.
     pub fn vault_paused(env: Env) -> bool {
         Self::bump_instance_ttl(&env);
         env.storage().instance().get(&DataKey::VaultPaused).unwrap_or(false)
     }
 
-    /// Dual authorization is mandatory both for pause and unpause.
-    pub fn emergency_pause(env: Env) -> Result<(), Error> {
+    pub fn emergency_pause(env: Env, approvals: Vec<Address>) -> Result<(), Error> {
         Self::bump_instance_ttl(&env);
-        let (admin, guardian) = Self::require_dual_authorization(&env)?;
-        if Self::vault_paused(env.clone()) {
-            return Err(Error::VaultAlreadyPaused);
-        }
+        let gov = Self::authorize_quorum(&env, &approvals)?;
+        if Self::vault_paused(env.clone()) { return Err(Error::VaultAlreadyPaused); }
         env.storage().instance().set(&DataKey::VaultPaused, &true);
-        VaultPauseChanged { paused: true, admin, guardian }.publish(&env);
+        VaultPauseChanged {
+            paused: true, approvals, governance_version: gov.version
+        }.publish(&env);
         Ok(())
     }
 
-    pub fn emergency_unpause(env: Env) -> Result<(), Error> {
+    pub fn emergency_unpause(env: Env, approvals: Vec<Address>) -> Result<(), Error> {
         Self::bump_instance_ttl(&env);
-        let (admin, guardian) = Self::require_dual_authorization(&env)?;
-        if !Self::vault_paused(env.clone()) {
-            return Err(Error::VaultNotPaused);
-        }
+        let gov = Self::authorize_quorum(&env, &approvals)?;
+        if !Self::vault_paused(env.clone()) { return Err(Error::VaultNotPaused); }
         env.storage().instance().set(&DataKey::VaultPaused, &false);
-        VaultPauseChanged { paused: false, admin, guardian }.publish(&env);
+        VaultPauseChanged {
+            paused: false, approvals, governance_version: gov.version
+        }.publish(&env);
         Ok(())
     }
 
     /// The existing token-policy entry point cannot run without an earlier
     /// jointly authorized schedule that has completed its minimum delay.
-    pub fn schedule_token_change(env: Env, token: Address, allowed: bool)
+    pub fn schedule_token_change(env: Env, token: Address, allowed: bool, approvals: Vec<Address>)
         -> Result<u32, Error> {
         Self::bump_instance_ttl(&env);
         Self::ensure_not_paused(&env)?;
-        Self::require_dual_authorization(&env)?;
+        Self::authorize_quorum(&env, &approvals)?;
         let key = DataKey::ScheduledTokenChange(token.clone());
         if env.storage().persistent().has(&key) {
             return Err(Error::PolicyAlreadyScheduled);
@@ -405,9 +603,9 @@ impl StellocVault {
         Ok(execute_at_ledger)
     }
 
-    pub fn cancel_token_change(env: Env, token: Address) -> Result<(), Error> {
+    pub fn cancel_token_change(env: Env, token: Address, approvals: Vec<Address>) -> Result<(), Error> {
         Self::bump_instance_ttl(&env);
-        Self::require_dual_authorization(&env)?;
+        Self::authorize_quorum(&env, &approvals)?;
         let key = DataKey::ScheduledTokenChange(token.clone());
         if !env.storage().persistent().has(&key) {
             return Err(Error::ChangeNotScheduled);
@@ -589,6 +787,7 @@ impl StellocVault {
         }
         let allocation = Self::get_allocation(env.clone(), payment.allocation_id)?;
         allocation.owner.require_auth();
+        Self::check_payment_epoch(&env, &payment)?;
         if env.ledger().sequence() > allocation.expires_at_ledger {
             return Err(Error::AllocationExpired);
         }
@@ -611,10 +810,11 @@ impl StellocVault {
         Ok(())
     }
 
-    pub fn set_token_allowed(env: Env, token: Address, allowed: bool) -> Result<(), Error> {
+    pub fn set_token_allowed(env: Env, token: Address, allowed: bool, approvals: Vec<Address>) -> Result<(), Error> {
         Self::bump_instance_ttl(&env);
         Self::ensure_not_paused(&env)?;
-        let (admin, _) = Self::require_dual_authorization(&env)?;
+        Self::authorize_quorum(&env, &approvals)?;
+        let admin = approvals.get(0).ok_or(Error::InvalidGovernance)?;
         let schedule_key = DataKey::ScheduledTokenChange(token.clone());
         let scheduled: ScheduledTokenChange = env.storage().persistent().get(&schedule_key)
             .ok_or(Error::ChangeNotScheduled)?;
@@ -688,6 +888,12 @@ impl StellocVault {
             allowed_recipients: policy.allowed_recipients.clone(),
         };
         Self::put_allocation(&env, &allocation);
+        let epoch_key = DataKey::RoleEpoch(policy.id);
+        env.storage().persistent().set(&epoch_key, &0_u64);
+        Self::bump_persistent_ttl(&env, &epoch_key);
+        let state_key = DataKey::AllocationState(policy.id);
+        env.storage().persistent().set(&state_key, &AllocationState::Created);
+        Self::bump_persistent_ttl(&env, &state_key);
         Self::put_accounting(&env, &allocation, &AllocationAccounting {
             funded: 0, reserved: 0, approved: 0, spent: 0, refunded: 0,
         })?;
@@ -712,6 +918,7 @@ impl StellocVault {
             allowed_recipients: policy.allowed_recipients,
         }
         .publish(&env);
+        Self::transition_state(&env, policy.id, AllocationState::Created, AllocationState::Configured)?;
         Ok(())
     }
 
@@ -722,9 +929,7 @@ impl StellocVault {
         if amount <= 0 {
             return Err(Error::InvalidAmount);
         }
-        if env.ledger().sequence() > allocation.expires_at_ledger {
-            return Err(Error::AllocationExpired);
-        }
+        Self::ensure_live(&env, &allocation)?;
         let updated_balance = allocation
             .balance
             .checked_add(amount)
@@ -735,6 +940,11 @@ impl StellocVault {
         allocation.balance = updated_balance;
         Self::put_accounting(&env, &allocation, &accounting)?;
         Self::put_allocation(&env, &allocation);
+        let current = Self::allocation_state(&env, &allocation)?;
+        if current == AllocationState::Configured {
+            Self::transition_state(&env, allocation_id, current, AllocationState::Funded)?;
+            Self::transition_state(&env, allocation_id, AllocationState::Funded, AllocationState::Active)?;
+        }
         let contract_address = env.current_contract_address();
         token::Client::new(&env, &allocation.token).transfer(&from, &contract_address, &amount);
         FundsDeposited {
@@ -758,6 +968,7 @@ impl StellocVault {
         Self::ensure_not_paused(&env)?;
         let allocation = Self::get_allocation(env.clone(), allocation_id)?;
         allocation.owner.require_auth();
+        Self::ensure_live(&env, &allocation)?;
         Self::validate_payment(&env, &allocation, &recipient, amount, true)?;
 
         let payment_id = env
@@ -794,6 +1005,10 @@ impl StellocVault {
             policy_version: policy.version,
         });
         Self::put_payment(&env, &payment);
+        let payment_epoch_key = DataKey::PaymentEpoch(payment_id);
+        env.storage().persistent().set(
+            &payment_epoch_key, &Self::role_epoch(&env, allocation_id));
+        Self::bump_persistent_ttl(&env, &payment_epoch_key);
         env.storage()
             .instance()
             .set(&DataKey::NextPaymentId, &next_payment_id);
@@ -828,6 +1043,7 @@ impl StellocVault {
             return Err(Error::PaymentNotApproved);
         }
         let mut allocation = Self::get_allocation(env.clone(), payment.allocation_id)?;
+        Self::check_payment_epoch(&env, &payment)?;
         let snapshot = Self::get_payment_approval(&env, payment_id)?;
         if env.ledger().sequence() < snapshot.ready_at_ledger {
             return Err(Error::PaymentTimelocked);
@@ -876,6 +1092,10 @@ impl StellocVault {
             return Err(Error::NoFundsToReclaim);
         }
 
+        let stored = Self::stored_state(&env, allocation_id)?;
+        if stored != AllocationState::Expired {
+            Self::transition_state(&env, allocation_id, stored, AllocationState::Expired)?;
+        }
         let amount = allocation.balance;
         let mut accounting = Self::get_accounting(&env, allocation_id)?;
         accounting.refunded = accounting.refunded.checked_add(amount)
@@ -887,6 +1107,7 @@ impl StellocVault {
         allocation.balance = 0;
         Self::put_accounting(&env, &allocation, &accounting)?;
         Self::put_allocation(&env, &allocation);
+        Self::transition_state(&env, allocation_id, AllocationState::Expired, AllocationState::Refunded)?;
         let contract_address = env.current_contract_address();
         token::Client::new(&env, &allocation.token).transfer(
             &contract_address,
@@ -927,22 +1148,6 @@ impl StellocVault {
         Ok(payment)
     }
 
-
-    fn require_guardian(env: &Env) -> Result<Address, Error> {
-        env.storage().instance().get(&DataKey::Guardian)
-            .ok_or(Error::GuardianNotConfigured)
-    }
-
-    fn require_dual_authorization(env: &Env) -> Result<(Address, Address), Error> {
-        let admin = Self::require_initialized(env)?;
-        let guardian = Self::require_guardian(env)?;
-        if admin == guardian {
-            return Err(Error::GuardianMustDiffer);
-        }
-        admin.require_auth();
-        guardian.require_auth();
-        Ok((admin, guardian))
-    }
 
     fn ensure_not_paused(env: &Env) -> Result<(), Error> {
         if env.storage().instance().get::<_, bool>(&DataKey::VaultPaused)
@@ -1095,9 +1300,8 @@ impl StellocVault {
             return Err(Error::PaymentAlreadyApproved);
         }
         let allocation = Self::get_allocation(env.clone(), payment.allocation_id)?;
-        if env.ledger().sequence() > allocation.expires_at_ledger {
-            return Err(Error::AllocationExpired);
-        }
+        Self::ensure_live(&env, &allocation)?;
+        Self::check_payment_epoch(&env, &payment)?;
         if approver == allocation.owner {
             return Err(Error::RequesterCannotApprove);
         }
@@ -1130,6 +1334,124 @@ impl StellocVault {
         Ok(())
     }
 
+    fn validate_governance(signers: &Vec<Address>, threshold: u32) -> Result<(), Error> {
+        if signers.len() < 2 || signers.len() > MAX_GOVERNANCE_SIGNERS
+            || threshold < 2 || threshold > signers.len() {
+            return Err(Error::InvalidGovernance);
+        }
+        for i in 0..signers.len() {
+            let signer = signers.get(i).ok_or(Error::InvalidGovernance)?;
+            for j in (i + 1)..signers.len() {
+                if signers.get(j) == Some(signer.clone()) {
+                    return Err(Error::InvalidGovernance);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn load_governance(env: &Env) -> Result<Governance, Error> {
+        env.storage().instance().get(&DataKey::Governance)
+            .ok_or(Error::GovernanceNotConfigured)
+    }
+
+    fn authorize_quorum(env: &Env, approvals: &Vec<Address>) -> Result<Governance, Error> {
+        let governance = Self::load_governance(env)?;
+        if approvals.len() < governance.threshold || approvals.len() > governance.signers.len() {
+            return Err(Error::InsufficientGovernanceApprovals);
+        }
+        for i in 0..approvals.len() {
+            let signer = approvals.get(i).ok_or(Error::InvalidGovernance)?;
+            if !governance.signers.contains(&signer) {
+                return Err(Error::UnauthorizedGovernanceSigner);
+            }
+            for j in (i + 1)..approvals.len() {
+                if approvals.get(j) == Some(signer.clone()) {
+                    return Err(Error::InvalidGovernance);
+                }
+            }
+            signer.require_auth();
+        }
+        Ok(governance)
+    }
+
+    fn stored_state(env: &Env, allocation_id: u64) -> Result<AllocationState, Error> {
+        let key = DataKey::AllocationState(allocation_id);
+        let state = env.storage().persistent().get(&key).ok_or(Error::AllocationNotFound)?;
+        Self::bump_persistent_ttl(env, &key);
+        Ok(state)
+    }
+
+    fn allocation_state(env: &Env, allocation: &Allocation) -> Result<AllocationState, Error> {
+        let state = Self::stored_state(env, allocation.id)?;
+        if env.ledger().sequence() > allocation.expires_at_ledger
+            && state != AllocationState::Closed && state != AllocationState::Refunded {
+            Ok(AllocationState::Expired)
+        } else {
+            Ok(state)
+        }
+    }
+
+    fn can_transition(from: AllocationState, to: AllocationState) -> bool {
+        matches!((from, to),
+            (AllocationState::Created, AllocationState::Configured) |
+            (AllocationState::Configured, AllocationState::Funded) |
+            (AllocationState::Funded, AllocationState::Active) |
+            (AllocationState::Configured, AllocationState::Paused) |
+            (AllocationState::Funded, AllocationState::Paused) |
+            (AllocationState::Active, AllocationState::Paused) |
+            (AllocationState::Paused, AllocationState::Configured) |
+            (AllocationState::Paused, AllocationState::Active) |
+            (AllocationState::Configured, AllocationState::Expired) |
+            (AllocationState::Funded, AllocationState::Expired) |
+            (AllocationState::Active, AllocationState::Expired) |
+            (AllocationState::Paused, AllocationState::Expired) |
+            (AllocationState::Expired, AllocationState::Refunded) |
+            (AllocationState::Configured, AllocationState::Closed) |
+            (AllocationState::Active, AllocationState::Closed) |
+            (AllocationState::Expired, AllocationState::Closed))
+    }
+
+    fn transition_state(env: &Env, id: u64, previous: AllocationState, current: AllocationState) -> Result<(), Error> {
+        if !Self::can_transition(previous, current) || Self::stored_state(env, id)? != previous {
+            return Err(Error::InvalidStateTransition);
+        }
+        let key = DataKey::AllocationState(id);
+        env.storage().persistent().set(&key, &current);
+        Self::bump_persistent_ttl(env, &key);
+        AllocationStateChanged { allocation_id: id, previous, current }.publish(env);
+        Ok(())
+    }
+
+    fn ensure_live(env: &Env, allocation: &Allocation) -> Result<(), Error> {
+        match Self::allocation_state(env, allocation)? {
+            AllocationState::Configured | AllocationState::Funded | AllocationState::Active => Ok(()),
+            AllocationState::Paused => Err(Error::AllocationPaused),
+            AllocationState::Expired => Err(Error::AllocationExpired),
+            _ => Err(Error::AllocationClosed),
+        }
+    }
+
+    fn role_epoch(env: &Env, id: u64) -> u64 {
+        let key = DataKey::RoleEpoch(id);
+        let epoch = env.storage().persistent().get(&key).unwrap_or(0_u64);
+        if env.storage().persistent().has(&key) {
+            Self::bump_persistent_ttl(env, &key);
+        }
+        epoch
+    }
+
+    fn check_payment_epoch(env: &Env, payment: &Payment) -> Result<(), Error> {
+        let key = DataKey::PaymentEpoch(payment.id);
+        let assigned_epoch = env.storage().persistent().get::<_, u64>(&key)
+            .ok_or(Error::PaymentRevoked)?;
+        Self::bump_persistent_ttl(env, &key);
+        if assigned_epoch != Self::role_epoch(env, payment.allocation_id) {
+            return Err(Error::PaymentRevoked);
+        }
+        Ok(())
+    }
+
     fn require_initialized(env: &Env) -> Result<Address, Error> {
         env.storage()
             .instance()
@@ -1147,9 +1469,7 @@ impl StellocVault {
         if amount <= 0 {
             return Err(Error::InvalidAmount);
         }
-        if env.ledger().sequence() > allocation.expires_at_ledger {
-            return Err(Error::AllocationExpired);
-        }
+        Self::ensure_live(env, allocation)?;
         if amount > allocation.per_payment_limit {
             return Err(Error::PaymentLimitExceeded);
         }
@@ -1247,14 +1567,16 @@ mod test {
         let owner = env.register(TestAccount, ());
         let guardian = env.register(TestAccount, ());
         client.initialize(&owner);
-        client.configure_guardian(&guardian);
+        client.configure_governance(
+            &Vec::from_array(&env, [owner.clone(), guardian.clone()]), &2);
         let token = env
             .register_stellar_asset_contract_v2(Address::generate(&env))
             .address();
         let initial_ledger = env.ledger().sequence();
-        let ready = client.schedule_token_change(&token, &true);
+        let approvals = Vec::from_array(&env, [owner.clone(), guardian.clone()]);
+        let ready = client.schedule_token_change(&token, &true, &approvals);
         env.ledger().set_sequence_number(ready);
-        client.set_token_allowed(&token, &true);
+        client.set_token_allowed(&token, &true, &approvals);
         // The test ledger rewinds only to retain legacy boundary tests with
         // fixed expiry ledgers (10 and 100). This is impossible on network.
         env.ledger().set_sequence_number(initial_ledger);
@@ -1269,6 +1591,11 @@ mod test {
             owner,
             guardian,
         }
+    }
+
+    fn quorum(context: &TestContext) -> Vec<Address> {
+        Vec::from_array(&context.env,
+            [context.owner.clone(), context.guardian.clone()])
     }
 
     fn create_allocation(context: &TestContext, per_payment_limit: i128) {
@@ -1384,9 +1711,9 @@ mod test {
         );
 
         let old_ledger = context.env.ledger().sequence();
-        let ready = client.schedule_token_change(&unapproved_token, &true);
+        let ready = client.schedule_token_change(&unapproved_token, &true, &quorum(&context));
         context.env.ledger().set_sequence_number(ready);
-        client.set_token_allowed(&unapproved_token, &true);
+        client.set_token_allowed(&unapproved_token, &true, &quorum(&context));
         context.env.ledger().set_sequence_number(old_ledger);
         assert_eq!(context.env.auths()[0].0, context.owner);
         assert!(client.is_token_allowed(&unapproved_token));
@@ -2138,26 +2465,26 @@ mod test {
         let c = setup();
         let vault = StellocVaultClient::new(&c.env, &c.contract_id);
         let new_token = Address::generate(&c.env);
-        let ready = vault.schedule_token_change(&new_token, &true);
+        let ready = vault.schedule_token_change(&new_token, &true, &quorum(&c));
         assert_eq!(c.env.auths().len(), 2);
-        assert_eq!(vault.try_set_token_allowed(&new_token, &true),
+        assert_eq!(vault.try_set_token_allowed(&new_token, &true, &quorum(&c)),
             Err(Ok(Error::ChangeTimelocked)));
-        vault.cancel_token_change(&new_token);
-        assert_eq!(vault.try_set_token_allowed(&new_token, &true),
+        vault.cancel_token_change(&new_token, &quorum(&c));
+        assert_eq!(vault.try_set_token_allowed(&new_token, &true, &quorum(&c)),
             Err(Ok(Error::ChangeNotScheduled)));
-        let second_ready = vault.schedule_token_change(&new_token, &true);
+        let second_ready = vault.schedule_token_change(&new_token, &true, &quorum(&c));
         c.env.ledger().set_sequence_number(second_ready);
-        vault.set_token_allowed(&new_token, &true);
+        vault.set_token_allowed(&new_token, &true, &quorum(&c));
         assert!(vault.is_token_allowed(&new_token));
-        vault.emergency_pause();
+        vault.emergency_pause(&quorum(&c));
         assert_eq!(c.env.auths().len(), 2);
         assert!(vault.vault_paused());
-        assert_eq!(vault.try_schedule_token_change(&new_token, &false),
+        assert_eq!(vault.try_schedule_token_change(&new_token, &false, &quorum(&c)),
             Err(Ok(Error::VaultPaused)));
-        assert_eq!(vault.try_emergency_pause(), Err(Ok(Error::VaultAlreadyPaused)));
-        vault.emergency_unpause();
+        assert_eq!(vault.try_emergency_pause(&quorum(&c)), Err(Ok(Error::VaultAlreadyPaused)));
+        vault.emergency_unpause(&quorum(&c));
         assert!(!vault.vault_paused());
-        assert_eq!(vault.try_emergency_unpause(), Err(Ok(Error::VaultNotPaused)));
+        assert_eq!(vault.try_emergency_unpause(&quorum(&c)), Err(Ok(Error::VaultNotPaused)));
         // The test setup's guardian remains the independent second actor.
         assert_ne!(c.guardian, c.owner);
     }
@@ -2172,7 +2499,7 @@ mod test {
         let pending = vault.request_payment(
             &1, &c.recipient, &20, &BytesN::from_array(&c.env, &[34; 32]));
         vault.approve_payment(&pending);
-        vault.emergency_pause();
+        vault.emergency_pause(&quorum(&c));
         assert_eq!(vault.try_deposit(&1, &c.owner, &10), Err(Ok(Error::VaultPaused)));
         assert_eq!(vault.try_request_payment(
             &1, &c.recipient, &1, &BytesN::from_array(&c.env, &[35; 32])),
@@ -2249,21 +2576,25 @@ mod test {
     }
 
     #[test]
-    fn guardian_bootstrap_rejects_same_key_and_reconfiguration() {
+    fn governance_bootstrap_requires_distinct_signers_and_quorum() {
         let env = Env::default();
         env.mock_all_auths();
         let contract_id = env.register(StellocVault, ());
         let vault = StellocVaultClient::new(&env, &contract_id);
         let admin = Address::generate(&env);
-        let guardian = Address::generate(&env);
+        let second = Address::generate(&env);
         vault.initialize(&admin);
-        assert_eq!(vault.try_configure_guardian(&admin),
-            Err(Ok(Error::GuardianMustDiffer)));
-        assert_eq!(vault.try_schedule_token_change(&guardian, &true),
-            Err(Ok(Error::GuardianNotConfigured)));
-        vault.configure_guardian(&guardian);
-        assert_eq!(vault.try_configure_guardian(&Address::generate(&env)),
-            Err(Ok(Error::GuardianAlreadyConfigured)));
+        assert_eq!(vault.try_configure_governance(
+            &Vec::from_array(&env, [admin.clone(), admin.clone()]), &2),
+            Err(Ok(Error::InvalidGovernance)));
+        assert_eq!(vault.try_schedule_token_change(&second, &true,
+            &Vec::from_array(&env, [admin.clone()])),
+            Err(Ok(Error::GovernanceNotConfigured)));
+        vault.configure_governance(
+            &Vec::from_array(&env, [admin.clone(), second.clone()]), &2);
+        assert_eq!(vault.try_configure_governance(
+            &Vec::from_array(&env, [admin, second]), &2),
+            Err(Ok(Error::GovernanceAlreadyConfigured)));
     }
 
     #[test]
@@ -2288,4 +2619,189 @@ mod test {
             Vec::from_array(&c.env, [next]));
     }
 
+    #[test]
+    fn governance_requires_independent_threshold_signers_and_consent() {
+        let context = setup();
+        let client = StellocVaultClient::new(&context.env, &context.contract_id);
+        assert_eq!(client.get_governance().threshold, 2);
+        assert_eq!(client.get_governance().version, 1);
+        assert_eq!(
+            client.try_set_token_allowed(
+                &context.token, &false,
+                &Vec::from_array(&context.env, [context.owner.clone()])),
+            Err(Ok(Error::InsufficientGovernanceApprovals))
+        );
+        assert_eq!(
+            client.try_set_token_allowed(
+                &context.token, &false,
+                &Vec::from_array(&context.env, [context.owner.clone(), context.owner.clone()])),
+            Err(Ok(Error::InvalidGovernance))
+        );
+        assert_eq!(
+            client.try_set_token_allowed(
+                &context.token, &false,
+                &Vec::from_array(&context.env, [
+                    context.owner.clone(), Address::generate(&context.env)])),
+            Err(Ok(Error::UnauthorizedGovernanceSigner))
+        );
+        assert!(client.is_token_allowed(&context.token));
+        let ready = client.schedule_token_change(&context.token, &false, &quorum(&context));
+        context.env.ledger().set_sequence_number(ready);
+        client.set_token_allowed(&context.token, &false, &quorum(&context));
+        assert!(!client.is_token_allowed(&context.token));
+        assert_eq!(context.env.auths().len(), 2);
+    }
+
+    #[test]
+    fn bootstrap_rejects_duplicate_signers_and_single_key_quorums() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let id = env.register(StellocVault, ());
+        let client = StellocVaultClient::new(&env, &id);
+        let admin = Address::generate(&env);
+        let second = Address::generate(&env);
+        client.initialize(&admin);
+        assert_eq!(
+            client.try_set_token_allowed(&second, &true, &Vec::from_array(&env, [admin.clone()])),
+            Err(Ok(Error::GovernanceNotConfigured))
+        );
+        assert_eq!(
+            client.try_configure_governance(&Vec::from_array(&env, [admin.clone(), admin.clone()]), &2),
+            Err(Ok(Error::InvalidGovernance))
+        );
+        assert_eq!(
+            client.try_configure_governance(&Vec::from_array(&env, [admin.clone(), second.clone()]), &1),
+            Err(Ok(Error::InvalidGovernance))
+        );
+        client.configure_governance(&Vec::from_array(&env, [admin.clone(), second.clone()]), &2);
+        assert_eq!(
+            client.try_configure_governance(&Vec::from_array(&env, [admin, second]), &2),
+            Err(Ok(Error::GovernanceAlreadyConfigured))
+        );
+    }
+
+    #[test]
+    fn governance_rotation_removes_the_old_signer_without_relying_on_it_again() {
+        let context = setup();
+        let client = StellocVaultClient::new(&context.env, &context.contract_id);
+        let replacement = Address::generate(&context.env);
+        let next = Vec::from_array(
+            &context.env, [replacement.clone(), context.guardian.clone()]);
+        client.rotate_governance(&next, &2, &quorum(&context));
+        assert_eq!(client.get_governance().version, 2);
+        assert_eq!(
+            client.try_set_token_allowed(&context.token, &false, &quorum(&context)),
+            Err(Ok(Error::UnauthorizedGovernanceSigner))
+        );
+        let ready = client.schedule_token_change(&context.token, &false, &next);
+        context.env.ledger().set_sequence_number(ready);
+        client.set_token_allowed(&context.token, &false, &next);
+        assert!(!client.is_token_allowed(&context.token));
+    }
+
+    #[test]
+    fn roles_rotate_with_pending_requests_invalidated_and_refund_destination_unchanged() {
+        let context = setup();
+        let client = StellocVaultClient::new(&context.env, &context.contract_id);
+        create_allocation(&context, 100);
+        deposit_into_allocation(&context, 1, 100);
+        let payment = client.request_payment(
+            &1, &context.recipient, &30, &BytesN::from_array(&context.env, &[13; 32]));
+        client.approve_payment(&payment);
+        let pending = client.request_payment(
+            &1, &context.recipient, &20, &BytesN::from_array(&context.env, &[15; 32]));
+        let new_owner = Address::generate(&context.env);
+        let new_approver = Address::generate(&context.env);
+        client.rotate_allocation_roles(&1, &new_owner, &new_approver, &quorum(&context));
+        let allocation = client.get_allocation(&1);
+        assert_eq!(allocation.owner, new_owner);
+        assert_eq!(allocation.approver, new_approver);
+        assert_eq!(allocation.refund_address, context.refund_address);
+        assert_eq!(client.get_allocation(&1).balance, 100);
+        assert_eq!(client.try_approve_payment(&payment), Err(Ok(Error::PaymentAlreadyApproved)));
+        assert_eq!(client.try_approve_payment(&pending), Err(Ok(Error::PaymentRevoked)));
+        assert_eq!(client.try_execute_payment(&payment), Err(Ok(Error::PaymentRevoked)));
+        assert_eq!(
+            client.try_rotate_allocation_roles(&1, &new_owner, &new_owner, &quorum(&context)),
+            Err(Ok(Error::RoleRotationInvalid))
+        );
+        let replacement = client.request_payment(
+            &1, &context.recipient, &30, &BytesN::from_array(&context.env, &[14; 32]));
+        assert_eq!(context.env.auths()[0].0, new_owner);
+        client.approve_payment(&replacement);
+        assert_eq!(context.env.auths()[0].0, new_approver);
+        client.execute_payment(&replacement);
+        assert_eq!(client.get_allocation(&1).balance, 70);
+    }
+
+    #[test]
+    fn state_machine_rejects_every_transition_not_in_the_matrix() {
+        let states = [
+            AllocationState::Created, AllocationState::Configured, AllocationState::Funded,
+            AllocationState::Active, AllocationState::Paused, AllocationState::Expired,
+            AllocationState::Closed, AllocationState::Refunded,
+        ];
+        let permitted = [
+            (0, 1), (1, 2), (2, 3), (1, 4), (2, 4), (3, 4),
+            (4, 1), (4, 3), (1, 5), (2, 5), (3, 5), (4, 5),
+            (5, 7), (1, 6), (3, 6), (5, 6),
+        ];
+        for (i, from) in states.iter().enumerate() {
+            for (j, to) in states.iter().enumerate() {
+                let valid = permitted.contains(&(i, j));
+                assert_eq!(
+                    StellocVault::can_transition(*from, *to), valid,
+                    "transition {i} -> {j} accepted incorrectly"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pause_resume_expiry_and_reclaim_follow_the_lifecycle() {
+        let context = setup();
+        let client = StellocVaultClient::new(&context.env, &context.contract_id);
+        create_allocation_with_expiry(&context, 1, 100, 10);
+        assert_eq!(client.get_allocation_state(&1), AllocationState::Configured);
+        let prior_events = context.env.events().all().len();
+        client.pause_allocation(&1, &quorum(&context));
+        assert!(context.env.events().all().len() > prior_events);
+        assert_eq!(client.get_allocation_state(&1), AllocationState::Paused);
+        assert_eq!(
+            client.try_deposit(&1, &context.owner, &1),
+            Err(Ok(Error::AllocationPaused))
+        );
+        client.resume_allocation(&1, &quorum(&context));
+        assert_eq!(client.get_allocation_state(&1), AllocationState::Configured);
+        deposit_into_allocation(&context, 1, 50);
+        assert_eq!(client.get_allocation_state(&1), AllocationState::Active);
+        client.pause_allocation(&1, &quorum(&context));
+        assert_eq!(client.get_allocation_state(&1), AllocationState::Paused);
+        assert_eq!(
+            client.try_close_allocation(&1),
+            Err(Ok(Error::InsufficientAllocationBalance))
+        );
+        context.env.ledger().set_sequence_number(11);
+        assert_eq!(client.get_allocation_state(&1), AllocationState::Expired);
+        assert_eq!(client.sync_allocation_state(&1), AllocationState::Expired);
+        assert_eq!(client.reclaim_expired(&1), 50);
+        assert_eq!(client.get_allocation_state(&1), AllocationState::Refunded);
+        assert_eq!(client.get_allocation(&1).balance, 0);
+        assert_eq!(client.try_resume_allocation(&1, &quorum(&context)), Err(Ok(Error::InvalidStateTransition)));
+        assert_eq!(client.try_deposit(&1, &context.owner, &1), Err(Ok(Error::AllocationClosed)));
+    }
+
+    #[test]
+    fn zero_balance_allocation_can_close_without_locking_any_funds() {
+        let context = setup();
+        let client = StellocVaultClient::new(&context.env, &context.contract_id);
+        create_allocation(&context, 100);
+        client.close_allocation(&1);
+        assert_eq!(client.get_allocation_state(&1), AllocationState::Closed);
+        assert_eq!(client.try_close_allocation(&1), Err(Ok(Error::InvalidStateTransition)));
+        assert_eq!(client.try_request_payment(
+            &1, &context.recipient, &1, &BytesN::from_array(&context.env, &[12; 32])),
+            Err(Ok(Error::AllocationClosed))
+        );
+    }
 }

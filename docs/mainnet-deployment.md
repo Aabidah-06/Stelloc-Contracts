@@ -20,7 +20,9 @@ handle and approval must be added to the release-specific deployment record
 before funds or application traffic are enabled. Missing peer approval is an
 automatic **NO-GO**.
 
-**Current candidate NO-GO:** Issues #15–#19 change the vault's code, ABI, accounting and governance trust boundaries. The historical pinned Wasm and prior review scope are not evidence for this candidate. Before Mainnet, complete independent security review, freeze a new source/Wasm digest, retest Testnet end-to-end and coordinate backend/frontend API migration. See [candidate design](security/budget-quorum-timelock-pause.md).
+**New-candidate blocker:** The allocation governance/lifecycle implementation is not covered by the historical manifest or historical review scope. [Issue #11's independent reviewer gate](security/independent-audit-gate.md) remains a separate mandatory **NO-GO** until a fresh signed, digest-bound attestation exists and clients are upgraded for its changed ABI.
+
+The Mainnet verification script now additionally requires an OpenPGP-signed external audit attestation with an exact reviewed source/Wasm digest match and zero unresolved critical/high findings. The release manager independently verifies the reviewer's key fingerprint and conflict declaration. See [independent audit gate](security/independent-audit-gate.md).
 
 ## Gate 1: freeze and reproduce the release
 
@@ -115,3 +117,7 @@ Create `docs/deployments/mainnet-YYYY-MM-DD.md` in the deployment PR with all
 public evidence, the release owner's GO/NO-GO decision, and the peer reviewer's
 named approval. Never record private keys, seed phrases, passwords, recovery
 material, signing payloads that are not meant to be public, or RPC credentials.
+
+## New contract feature candidate: NO-GO without renewed independent review
+
+The changes proposed in issues #15–#19 alter the on-chain ABI, accounting invariants, role-rotation interactions, timelocks and emergency pause. The older frozen manifest and independent review scope do not attest to the combined code. Re-run complete Soroban tests, integration rehearsal, source/Wasm freeze, independent review and all signed audit gates before any production deployment. See [combined security design](security/budget-quorum-timelock-pause.md).

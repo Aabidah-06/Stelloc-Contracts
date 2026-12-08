@@ -15,16 +15,15 @@ report required by issue #4.
 | SR-06 | Low | `NextPaymentId + 1` was not checked explicitly. | `checked_add` returns `PaymentIdOverflow` before any payment state write. | `payment_identifier_cannot_wrap_or_create_partial_state` |
 | SR-07 | Medium | Allocation creation allowed empty recipients, already-expired policy, and unbounded recipient vectors. | Typed `AllocationPolicy` validates future expiry, 1–50 recipients, positive limit and independent approver. | `allocation_policy_rejects_empty_recipients_and_nonfuture_expiry` |
 | SR-08 | Low | Events omitted policy fields needed to independently reconcile state. | Events now include token, actors, allocation/payment IDs, reference, limits, expiry and refund destination as applicable. | Generated contract-event snapshots and source review |
-| SR-09 | Informational | Stored administrator had no authority and the upgrade model was ambiguous. | Administrator authority is limited to future token allowlisting. The contract intentionally exposes no upgrade, pause or withdrawal method. | ABI/Wasm exported-function inspection |
+| SR-09 | Informational | Stored administrator had no authority and the upgrade model was ambiguous. | Administrator authority is limited to future token allowlisting. The historical contract exposed no upgrade, pause or withdrawal method. The new candidate adds threshold-governed allocation pause and role rotation, requiring fresh review. | ABI/Wasm exported-function inspection |
 
 ## Residual risks requiring independent assessment
 
-- Administrator compromise can allowlist a hostile token for new allocations,
+- The historical administrator compromise could allowlist a hostile token; the new candidate requires threshold approvals for token admission,
   though it cannot change existing policies or move existing funds.
 - Dormant ledger entries can archive; operational TTL monitoring/restoration is
   required despite the one-year renewal target.
-- The contract cannot pause or upgrade in place. Migration after a defect is an
-  operational and governance risk.
+- The candidate can pause individual allocations with a quorum but still cannot upgrade in place. Migration after a defect remains an operational and governance risk.
 - Approved requests do not reserve balance, so transaction ordering determines
   which of several individually valid requests executes first.
 - Public execution/reclaim is intentional for liveness and depends on immutable
@@ -34,6 +33,10 @@ No maintainer-identified critical or high finding remains unresolved in the
 audit candidate. That statement is not independent assurance and cannot close
 issue #4.
 
-## Candidate controls (issues #15–#19)
+## New candidate changes not independently audited
 
-The older self-review describes a contract without reservations, approval-quorum configuration, or pause support. The proposed changes introduce those controls; review [their invariants and residual risks](budget-quorum-timelock-pause.md). This note is **not** an audit attestation or a claim of vulnerability remediation on deployed contracts.
+The changes for issues #10, #12, #13 and #14 introduce threshold quorum checks, signer/role rotation, pending-payment epoch invalidation and an explicit allocation state machine. See `allocation-vault-threat-model.md` for adversary analysis and test mapping. **Issue #11 remains open** until an external reviewer independently examines the exact new source and compiled Wasm, remediates all high/critical findings and signs the attestation.
+
+## Combined contract candidate (issues #15–#19)
+
+The latest proposal adds reservation/accounting, controlled recipient replacement, frozen payment approval thresholds, timelocks and a global pause. Unlike an earlier prototype, it integrates the upstream multi-party governance, role epochs and allocation state machine. This is an implementation description, **not** an external security-review attestation. See [security design](budget-quorum-timelock-pause.md).

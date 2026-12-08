@@ -4,11 +4,11 @@
 
 ## Scope and compatibility
 
-This contribution is based on upstream `main` and does **not** silently incorporate the unmerged issues #10–#14 feature branch. It adds a two-key incident guardian for privileged token-policy changes and global emergency pause. Future integration with the separate governance/role-rotation work must reconcile shared ABI and storage changes; do not blindly merge either implementation into an already deployed vault.
+This contribution incorporates upstream's threshold-governance, signer/role rotation, and allocation-lifecycle model (#10–#14). The global emergency pause and privileged token changes use the **existing minimum two-signer governance quorum**, not a second independent guardian system. The contract changes the ABI and storage and must not be automatically upgraded in an existing deployment.
 
-**Breaking initialization flow:** `initialize(admin)` is still one-time, but token admission now requires `configure_guardian(guardian)`, followed by `schedule_token_change(token, allowed)` and the minimum ledger delay before `set_token_allowed(token, allowed)` succeeds. Both the administrator and guardian authorize scheduling, cancellation and execution. They must be different `Address` values and should be under genuinely independent custody.
+**Breaking token administration flow:** `initialize(admin)` and `configure_governance(signers, threshold)` retain the upstream one-time bootstrap and minimum two-signer quorum. Token admission now additionally requires `schedule_token_change(token, allowed, approvals)` followed by the minimum ledger delay before `set_token_allowed(token, allowed, approvals)`. Independent, active governance signers authorize scheduling, cancellation and execution. Rotation of governance signers remains available.
 
-Other new methods include `emergency_pause`, `emergency_unpause`, `vault_paused`, `get_allocation_accounting`, `schedule_recipient_change`, `apply_recipient_change`, `cancel_recipient_change`, `schedule_approval_policy`, `apply_approval_policy`, `cancel_approval_policy`, `approve_payment_by`, `get_payment_approvals`, `get_approval_policy_for` and `cancel_payment`.
+Other new methods include `emergency_pause(approvals)`, `emergency_unpause(approvals)`, `vault_paused`, `get_allocation_accounting`, `schedule_recipient_change`, `apply_recipient_change`, `cancel_recipient_change`, `schedule_approval_policy`, `apply_approval_policy`, `cancel_approval_policy`, `approve_payment_by`, `get_payment_approvals`, `get_approval_policy_for` and `cancel_payment`.
 
 On-chain storage records, serialized event schemas and client-facing contract specs change. Existing deployed contract IDs keep the old behavior; they are not upgraded by this source-only PR.
 
@@ -50,11 +50,11 @@ Stellar ledger sequences, not wall-clock estimates, are authoritative. A stalled
 
 ## #19 — Global emergency pause
 
-`emergency_pause` and `emergency_unpause` both require the administrator and distinct guardian to authorize. A repeated pause or unpause rejects; every successful transition emits `VaultPauseChanged` with both roles.
+`emergency_pause(approvals)` and `emergency_unpause(approvals)` both require the current governance quorum of distinct approved signers to authorize. A repeated pause or unpause rejects; every successful transition emits `VaultPauseChanged` with the approving signer set and governance version.
 
-**Blocked while paused:** new allocation creation, deposits, payment requests, payment approvals, payment execution, token admission changes and scheduling/applying recipient or approval policies.
+**Blocked while globally paused:** new allocation creation, deposits, payment requests, payment approvals, payment execution, token admission changes and scheduling/applying recipient or approval policies.
 
-**Still permitted while paused:** read-only inspection, cancellation of outstanding payments or pending changes, governance unpause, and permissionless `reclaim_expired` to an allocation's original refund address after expiry. This avoids using an emergency switch to lock refunds indefinitely.
+**Still permitted while globally paused:** read-only inspection, cancellation of outstanding payments or pending changes, governance unpause, and permissionless `reclaim_expired` to an allocation's original refund address after expiry. This avoids using an emergency switch to lock refunds indefinitely.
 
 ## Tests and operational release gate
 
@@ -69,16 +69,20 @@ Relevant unit tests added in `src/lib.rs`:
 - `token_timelock_cancellation_and_two_party_emergency_pause`
 - `paused_vault_blocks_new_activity_but_expired_refunds_remain_callable`
 - `policy_cancellation_and_invalid_thresholds_are_fail_closed`
-- `guardian_bootstrap_rejects_same_key_and_reconfiguration`
+- `governance_bootstrap_requires_distinct_signers_and_quorum`
 - `recipient_update_waits_for_all_requests_created_during_review`
 
 Run `scripts/verify-candidate.ps1` in the GitHub Actions PR workflow: secret scan, `cargo fmt --all -- --check`, locked Clippy with warnings denied, `cargo test --locked`, and locked Stellar Wasm build. This candidate script **does not** assert that its Wasm digest equals the historical `release/manifest.json`. The old frozen verification remains for historical main releases. Reproduce and independently audit the new final binary, update the release manifest from an approved review, and coordinate backend/frontend ABI changes **before** considering Mainnet cutover.
 
 ## Explicit residual risks
 
-- The guardian and administrator are two independent **addresses**, not a guarantee of two independent people or organizations.
-- Lost guardian authority cannot currently be rotated through this feature set; that belongs in a separately reviewed governance/recovery design. Do not store key material in the repository.
+- The governance quorum counts distinct **addresses**, not necessarily distinct people or organizations. Operators must maintain independent signer custody.
+- Governance signers can be rotated only by the prior quorum with new-signer acceptance. Outstanding payment authorization is invalidated by allocation-role rotation, and its reserved amount is released without iterating old payment records. Never store private key material in the repository.
 - Multiple pending approvals do not reserve different physical tokens: accounting is per allocation and relies on atomic Soroban token operations.
 - A malicious/defective allowlisted token could still violate expectations; independent review and carefully curated token admission remain necessary.
 - Time-triggered execution is not automatic: a submitted transaction must invoke a function after the required ledger.
 - Changes here do not cure an existing deployed Testnet vault; a new reviewed deployment and integration migration are necessary.
+
+### Interaction with upstream governance and lifecycle
+
+This merge preserves `configure_governance`, `rotate_governance`, `rotate_allocation_roles`, `pause_allocation`, `resume_allocation`, `get_allocation_state`, `sync_allocation_state`, and `close_allocation`. Payment requests now record both a role epoch and a versioned approval snapshot. A governance-authorized role rotation invalidates pending old-epoch payments, releases their reserved/approved aggregate, resets the approval policy to the new approver prospectively, and cancels pending owner/approver rule-change schedules. Local pauses and global pauses are independently enforced. Existing upstream governance/lifecycle tests remain included.

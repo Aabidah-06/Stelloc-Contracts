@@ -88,6 +88,13 @@ try {
         throw "Wasm hash mismatch. Expected $($manifest.wasm_sha256), received $artifactHash."
     }
 
+    if ($Network -eq "mainnet") {
+        & "$PSScriptRoot/verify-audit-attestation.ps1" -ManifestPath "$repositoryRoot/release/manifest.json"
+        if ($LASTEXITCODE -ne 0) {
+            throw "NO-GO: independent audit attestation failed."
+        }
+    }
+
     [PSCustomObject]@{
         network = $Network
         network_passphrase = $expectedPassphrases[$Network]

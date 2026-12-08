@@ -22,14 +22,13 @@ paid bug bounty; do not test against Mainnet or move funds you do not own.
 
 ## Supported security target
 
-Only the audit candidate identified in
-[`docs/security/review-scope.md`](docs/security/review-scope.md) is in scope for
-Mainnet review. Existing Testnet deployments are demonstrations and must not
+The previously frozen candidate identified in
+[`docs/security/review-scope.md`](docs/security/review-scope.md) is a historical audit target; it does **not** cover the new multi-party governance and lifecycle source. Review the [new audit gate](docs/security/independent-audit-gate.md) and [threat model](docs/security/allocation-vault-threat-model.md). Existing Testnet deployments are demonstrations and must not
 be treated as production contracts.
 
 Issue #4 remains the Mainnet-blocking gate until a genuinely independent
 reviewer signs a report with no unresolved critical or high findings.
 
-## Current unreviewed security candidate
+## Current contributor candidate (#15–#19)
 
-Issues #15–#19 modify allocation accounting, approval quorum, recipient rules, privileged timelocks and emergency pause. The frozen review scope/digest belong to an older candidate and **do not cover these changes**. Treat this source as Testnet evaluation only pending a fresh independent audit of its final commit and Wasm. Review [the design and threat-boundary notes](docs/security/budget-quorum-timelock-pause.md).
+The pending reservation, recipient update, quorum-approval, timelock and global-pause changes are not part of the previously frozen reviewed artifact. Treat them as an unaudited Testnet candidate until CI, integration testing, independent audit, and a new final Wasm/source digest are complete. See [security design](docs/security/budget-quorum-timelock-pause.md).
