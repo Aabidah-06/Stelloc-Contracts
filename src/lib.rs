@@ -248,7 +248,7 @@ impl StellocVault {
         if !signers.contains(&bootstrap) {
             return Err(Error::InvalidGovernance);
         }
-        bootstrap.require_auth();
+        // Bootstrap is in the signer set, so the loop below authenticates it.
         for signer in signers.iter() {
             signer.require_auth();
         }
@@ -271,7 +271,9 @@ impl StellocVault {
         Self::validate_governance(&signers, threshold)?;
         let version = previous.version.checked_add(1).ok_or(Error::EpochOverflow)?;
         for signer in signers.iter() {
-            signer.require_auth();
+            if !approvals.contains(&signer) {
+                signer.require_auth();
+            }
         }
         env.storage().instance().set(&DataKey::Governance,
             &Governance { signers: signers.clone(), threshold, version });
@@ -438,7 +440,6 @@ impl StellocVault {
         let state_key = DataKey::AllocationState(policy.id);
         env.storage().persistent().set(&state_key, &AllocationState::Created);
         Self::bump_persistent_ttl(&env, &state_key);
-        Self::transition_state(&env, policy.id, AllocationState::Created, AllocationState::Configured)?;
         AllocationCreated {
             allocation_id: policy.id,
             owner: policy.owner,
@@ -450,6 +451,7 @@ impl StellocVault {
             allowed_recipients: policy.allowed_recipients,
         }
         .publish(&env);
+        Self::transition_state(&env, policy.id, AllocationState::Created, AllocationState::Configured)?;
         Ok(())
     }
 
