@@ -36,3 +36,7 @@ issue #4.
 ## New candidate changes not independently audited
 
 The changes for issues #10, #12, #13 and #14 introduce threshold quorum checks, signer/role rotation, pending-payment epoch invalidation and an explicit allocation state machine. See `allocation-vault-threat-model.md` for adversary analysis and test mapping. **Issue #11 remains open** until an external reviewer independently examines the exact new source and compiled Wasm, remediates all high/critical findings and signs the attestation.
+
+## Combined contract candidate (issues #15–#19)
+
+The latest proposal adds reservation/accounting, controlled recipient replacement, frozen payment approval thresholds, timelocks and a global pause. Unlike an earlier prototype, it integrates the upstream multi-party governance, role epochs and allocation state machine. This is an implementation description, **not** an external security-review attestation. See [security design](budget-quorum-timelock-pause.md).

@@ -28,3 +28,7 @@ be treated as production contracts.
 
 Issue #4 remains the Mainnet-blocking gate until a genuinely independent
 reviewer signs a report with no unresolved critical or high findings.
+
+## Current contributor candidate (#15–#19)
+
+The pending reservation, recipient update, quorum-approval, timelock and global-pause changes are not part of the previously frozen reviewed artifact. Treat them as an unaudited Testnet candidate until CI, integration testing, independent audit, and a new final Wasm/source digest are complete. See [security design](docs/security/budget-quorum-timelock-pause.md).

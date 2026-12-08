@@ -117,3 +117,7 @@ Create `docs/deployments/mainnet-YYYY-MM-DD.md` in the deployment PR with all
 public evidence, the release owner's GO/NO-GO decision, and the peer reviewer's
 named approval. Never record private keys, seed phrases, passwords, recovery
 material, signing payloads that are not meant to be public, or RPC credentials.
+
+## New contract feature candidate: NO-GO without renewed independent review
+
+The changes proposed in issues #15–#19 alter the on-chain ABI, accounting invariants, role-rotation interactions, timelocks and emergency pause. The older frozen manifest and independent review scope do not attest to the combined code. Re-run complete Soroban tests, integration rehearsal, source/Wasm freeze, independent review and all signed audit gates before any production deployment. See [combined security design](security/budget-quorum-timelock-pause.md).

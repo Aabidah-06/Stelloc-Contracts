@@ -121,3 +121,7 @@ cargo audit --locked
 The first command must rebuild the exact Wasm digest in the table above. A
 reviewer should repeat it in a fresh clone and record operating system plus
 command outputs in the signed report.
+
+## Subsequent unaudited PR candidate (#15–#19)
+
+The source/Wasm identities above are historical. They exclude the new budget, recipient, payment-quorum, timelock, and global emergency-pause features. Any release including these changes needs its own reviewed source commit, Wasm SHA-256, and independent report. See [new candidate controls](budget-quorum-timelock-pause.md).
