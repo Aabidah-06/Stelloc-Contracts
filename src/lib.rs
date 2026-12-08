@@ -493,7 +493,7 @@ impl StellocVault {
         let allocation = Self::get_allocation(env.clone(), id)?;
         allocation.owner.require_auth();
         allocation.approver.require_auth();
-        Self::validate_approval_policy(&allocation.owner, &proposed)?;
+        Self::validate_approval_policy(&env, &allocation.owner, &proposed)?;
         if env.ledger().sequence() > allocation.expires_at_ledger {
             return Err(Error::AllocationExpired);
         }
@@ -526,7 +526,7 @@ impl StellocVault {
         let next_version = previous.version.checked_add(1).ok_or(Error::ScheduleOverflow)?;
         let mut policy = scheduled.policy;
         policy.version = next_version;
-        Self::validate_approval_policy(&allocation.owner, &policy)?;
+        Self::validate_approval_policy(&env, &allocation.owner, &policy)?;
         for signer in policy.approvers.iter() {
             if signer != allocation.approver {
                 signer.require_auth();
@@ -664,6 +664,10 @@ impl StellocVault {
         }
         if policy.owner == policy.approver {
             return Err(Error::ApproverMustDifferFromOwner);
+        }
+        if policy.owner == env.current_contract_address()
+            || policy.approver == env.current_contract_address() {
+            return Err(Error::InvalidApprovalPolicy);
         }
         Self::validate_recipients(
             &env, &policy.allowed_recipients, &policy.owner, &policy.approver,
@@ -984,7 +988,8 @@ impl StellocVault {
         Ok(())
     }
 
-    fn validate_approval_policy(owner: &Address, policy: &ApprovalPolicy) -> Result<(), Error> {
+    fn validate_approval_policy(env: &Env, owner: &Address, policy: &ApprovalPolicy)
+        -> Result<(), Error> {
         if policy.approvers.is_empty() || policy.approvers.len() > MAX_APPROVERS ||
             policy.threshold == 0 || policy.threshold > policy.approvers.len() ||
             policy.high_value_from <= 0 {
@@ -1001,6 +1006,9 @@ impl StellocVault {
             let signer = policy.approvers.get(i).ok_or(Error::InvalidApprovalPolicy)?;
             if signer == *owner {
                 return Err(Error::RequesterCannotApprove);
+            }
+            if signer == env.current_contract_address() {
+                return Err(Error::InvalidApprovalPolicy);
             }
             for j in (i + 1)..policy.approvers.len() {
                 if policy.approvers.get(j) == Some(signer.clone()) {
@@ -2010,6 +2018,12 @@ mod test {
             per_payment_limit: 100, expires_at_ledger: 100,
             allowed_recipients: recipients,
         }), Err(Ok(Error::DuplicateRecipient)));
+        assert_eq!(vault.try_create_allocation(&AllocationPolicy {
+            id: 1, owner: c.owner.clone(), approver: c.contract_id.clone(),
+            refund_address: c.refund_address.clone(), token: c.token.clone(),
+            per_payment_limit: 100, expires_at_ledger: 100,
+            allowed_recipients: Vec::from_array(&c.env, [c.recipient.clone()]),
+        }), Err(Ok(Error::InvalidApprovalPolicy)));
         for rejected in [c.owner.clone(), c.approver.clone(), c.contract_id.clone()] {
             assert_eq!(vault.try_create_allocation(&AllocationPolicy {
                 id: 1, owner: c.owner.clone(), approver: c.approver.clone(),
@@ -2208,6 +2222,13 @@ mod test {
         };
         assert_eq!(vault.try_schedule_approval_policy(&1, &owner_approver),
             Err(Ok(Error::RequesterCannotApprove)));
+        let vault_as_approver = ApprovalPolicy {
+            approvers: Vec::from_array(&c.env, [c.contract_id.clone()]),
+            threshold: 1, high_value_from: i128::MAX,
+            high_value_delay: 0, version: 1,
+        };
+        assert_eq!(vault.try_schedule_approval_policy(&1, &vault_as_approver),
+            Err(Ok(Error::InvalidApprovalPolicy)));
         let bad_delay = ApprovalPolicy {
             approvers: Vec::from_array(&c.env, [c.approver.clone()]),
             threshold: 1, high_value_from: 10,
