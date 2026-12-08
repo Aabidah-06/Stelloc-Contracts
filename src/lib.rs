@@ -1003,11 +1003,16 @@ impl StellocVault {
             return Err(Error::ChangeNotScheduled);
         }
         Self::require_ready(&env, scheduled.execute_at_ledger)?;
+        // Failed interface checks must not consume the approved schedule.
+        let checked_decimals = if allowed {
+            Some(Self::validate_token_interface(&env, &token)?)
+        } else {
+            None
+        };
         env.storage().persistent().remove(&schedule_key);
         let key = DataKey::AllowedToken(token.clone());
         let decimals_key = DataKey::TokenDecimals(token.clone());
-        if allowed {
-            let decimals = Self::validate_token_interface(&env, &token)?;
+        if let Some(decimals) = checked_decimals {
             env.storage().persistent().set(&decimals_key, &decimals);
             Self::bump_persistent_ttl(&env, &decimals_key);
             env.storage().persistent().set(&key, &true);
